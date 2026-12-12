@@ -37,3 +37,29 @@ npx wrangler deploy
 - **Google Gemini**：
   - 若帳號已開通 Custom MCP：`Connected Apps → Add Custom App` 填入 `https://.../mcp`（或於 Gemini CLI / Antigravity 直接加入 MCP 設定）。
   - 雙保險通道：Worker 每次同步都會在你的 Google Drive 自動刷新 `GarminHealthVault/llm_library/latest_briefing.md`、`all_time_weekly.csv` 與 `reviews/ai_consult_log.md`，Gemini 原生 Drive 連接器隨時可直接讀取！
+
+## 6. GitHub Actions 自動建置並發佈 Android APK（Release）
+
+專案已內建 Capacitor Android 封裝與 [`.github/workflows/release-apk.yml`](../.github/workflows/release-apk.yml)。
+
+### 觸發方式（二擇一）
+1. **推 Tag 自動發佈**：
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+2. **手動一鍵觸發**：到 GitHub Repo → `Actions` → `Release Android APK` → `Run workflow`（可自訂版本號，留空自動命名為 `v0.1.<run_number>`）。
+
+### 選用：設定正式簽章 Keystore（保留資料無縫升級）
+未設定 Secrets 時，Workflow 會自動產出可直接安裝的 `*-debug.apk`；若要產出正式簽章的 `*-release.apk`，請產生一次 Keystore 並設定以下 4 個 Repository Secrets：
+```bash
+keytool -genkey -v -keystore release-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias venu4
+base64 -w 0 release-keystore.jks
+```
+- `ANDROID_KEYSTORE_BASE64`（上面輸出的 base64 字串）
+- `ANDROID_KEYSTORE_PASSWORD`
+- `ANDROID_KEY_ALIAS`（例如 `venu4`）
+- `ANDROID_KEY_PASSWORD`
+
+（若希望 APK 內建預設連線到你的 Cloudflare Worker，可在 Repo Settings → `Variables` 加入 `VITE_API_BASE_URL`、在 `Secrets` 加入 `VITE_API_ACCESS_TOKEN`。）
+

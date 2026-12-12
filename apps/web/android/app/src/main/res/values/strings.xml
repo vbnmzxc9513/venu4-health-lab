@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Venu 4 Health Lab</string>
+    <string name="title_activity_main">Venu 4 Health Lab</string>
+    <string name="package_name">com.vbnmzxc9513.venu4healthlab</string>
+    <string name="custom_url_scheme">com.vbnmzxc9513.venu4healthlab</string>
+</resources>
