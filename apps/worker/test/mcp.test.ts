@@ -1,0 +1,69 @@
+import { describe, expect, it } from 'vitest';
+import { GoogleDriveVault } from '../src/drive.js';
+import { splitDateRanges } from '../src/garmin.js';
+import { handleMcpJsonRpc } from '../src/mcp.js';
+
+describe('@venu4/worker Remote MCP & Garmin chunking', () => {
+  it('splits date ranges respecting Garmin 28-day window limits', () => {
+    const chunks = splitDateRanges('2026-09-01', '2026-11-30', 28);
+    expect(chunks.length).toBe(4);
+    expect(chunks[0]!.start).toBe('2026-09-01');
+    expect(chunks[chunks.length - 1]!.end).toBe('2026-11-30');
+  });
+
+  it('exposes 12 read/write MCP tools with zero delete tools and immutable Garmin raw data', async () => {
+    const vault = new GoogleDriveVault({});
+    const listResp = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, vault, null);
+    const tools = (listResp.result as { tools: Array<{ name: string }> }).tools;
+
+    expect(tools.length).toBe(12);
+    expect(tools.some((t) => t.name.includes('delete'))).toBe(false);
+    expect(tools.some((t) => t.name === 'get_today_briefing')).toBe(true);
+    expect(tools.some((t) => t.name === 'log_daily_checkin')).toBe(true);
+    expect(tools.some((t) => t.name === 'save_ai_review')).toBe(true);
+  });
+
+  it('allows Muse to write Hooper check-in and supports Audit Undo without altering Garmin biometrics', async () => {
+    const vault = new GoogleDriveVault({});
+    const before = await vault.computeDashboardBundle();
+    const latestDate = before.records[before.records.length - 1]!.date;
+    const origHrv = before.records[before.records.length - 1]!.garmin.hrvNightMs;
+    const origHooperTotal = before.records[before.records.length - 1]!.hooper?.total;
+
+    const writeResp = await handleMcpJsonRpc(
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'log_daily_checkin',
+          arguments: {
+            morningDate: latestDate,
+            stress: 6,
+            fatigue: 6,
+            sourceAgent: 'muse',
+            behaviors: [{ behaviorDate: '2026-12-11', tag: '加班 / 高壓會議' }],
+          },
+        },
+      },
+      vault,
+      null
+    );
+
+    const parsed = JSON.parse(
+      ((writeResp.result as { content: Array<{ text: string }> }).content[0]!).text
+    ) as { saved: boolean; auditId: string; hooper: { stress: number; writtenBy: string } };
+    expect(parsed.saved).toBe(true);
+    expect(parsed.hooper.stress).toBe(6);
+    expect(parsed.hooper.writtenBy).toBe('muse');
+
+    // Garmin HRV untouched
+    const mid = await vault.computeDashboardBundle();
+    expect(mid.records[mid.records.length - 1]!.garmin.hrvNightMs).toBe(origHrv);
+
+    // Undo restores previous Hooper total
+    await vault.undoAuditEntry(parsed.auditId);
+    const afterUndo = await vault.computeDashboardBundle();
+    expect(afterUndo.records[afterUndo.records.length - 1]!.hooper?.total).toBe(origHooperTotal);
+  });
+});

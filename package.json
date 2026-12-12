@@ -1,0 +1,22 @@
+{
+  "name": "venu4-health-lab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "npm run typecheck -w @venu4/shared && npm run typecheck -w @venu4/worker && npm run typecheck -w @venu4/web",
+    "build": "npm run build -w @venu4/shared && npm run build -w @venu4/web",
+    "dev:web": "npm run dev -w @venu4/web",
+    "dev:worker": "npm run dev -w @venu4/worker"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

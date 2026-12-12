@@ -1,0 +1,21 @@
+name = "venu4-health-lab-worker"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Daily Garmin Personal API sync at 08:00, 13:00, 22:00 UTC+8 (00:00, 05:00, 14:00 UTC)
+[triggers]
+crons = ["0 0,5,14 * * *"]
+
+[vars]
+GARMIN_BASE_URL = "https://personal.connectapi.garmin.com"
+DRIVE_ROOT_FOLDER_NAME = "GarminHealthVault"
+CORS_ORIGIN = "*"
+
+# Configure secrets via `wrangler secret put`:
+# - GARMIN_PERSONAL_API_KEY
+# - GOOGLE_CLIENT_ID
+# - GOOGLE_CLIENT_SECRET
+# - GOOGLE_REFRESH_TOKEN
+# - ALLOWED_USER_EMAIL
+# - API_ACCESS_TOKEN

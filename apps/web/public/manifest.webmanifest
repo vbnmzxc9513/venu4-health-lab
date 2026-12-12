@@ -1,0 +1,10 @@
+{
+  "name": "Venu 4 Health Lab",
+  "short_name": "Venu4 Lab",
+  "description": "Garmin Venu 4 專業運動科學與個人身心健康分析平台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#2563eb",
+  "icons": []
+}

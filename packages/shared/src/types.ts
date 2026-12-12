@@ -1,0 +1,261 @@
+export type AgentSource = 'web_ui' | 'gpt' | 'gemini' | 'muse' | 'cron_sync' | 'manual_paste';
+
+export type CalibrationStage = 'day_1_6' | 'day_7_27' | 'day_28_59' | 'calibrated_60d';
+
+export type QuadrantCode =
+  | 'swc_homeostasis'
+  | 'q1_positive_adaptation'
+  | 'q2_sympathetic_load'
+  | 'q3a_parasympathetic_nfor'
+  | 'q3b_parasympathetic_saturation'
+  | 'q_artifact_coactivation'
+  | 'missing_data';
+
+export type ReadinessLight = 'green' | 'yellow' | 'red' | 'calibrating' | 'partial_missing';
+
+export type BodyGoalPhase = 'cut' | 'maintain' | 'bulk';
+
+export interface PhysiologyProfile {
+  hrMax: number;
+  lthr: number;
+  hrRestBaseline: number;
+  zoneMethod: 'lthr' | 'hrr';
+  sleepTargetMinutes: number;
+  dailyNeatStepGoal: number;
+  bodyGoalPhase: BodyGoalPhase;
+  customTags: string[];
+  /** Optional flags that modify HR interpretation */
+  betaBlockerActive?: boolean;
+  menstrualTrackingEnabled?: boolean;
+  garminKeyExpiresAt?: string; // ISO date YYYY-MM-DD
+}
+
+export interface WorkoutSummary {
+  id: string;
+  date: string; // YYYY-MM-DD
+  name: string;
+  type: 'running' | 'cycling' | 'swimming' | 'strength' | 'walking' | 'hiit' | 'other';
+  isAerobicEndurance: boolean;
+  durationMinutes: number;
+  avgHr?: number;
+  maxHr?: number;
+  activeCalories?: number;
+  steps?: number;
+  /** Seconds spent in Garmin HR zones 1..5 */
+  hrZoneSeconds?: [number, number, number, number, number];
+}
+
+export interface WorkoutContext {
+  activityId: string;
+  date: string; // YYYY-MM-DD
+  durationMinutes: number;
+  /** Full Foster 0..10 integer scale */
+  srpe: number;
+  modality: 'strength' | 'aerobic' | 'mixed';
+  painFlag?: {
+    location: string;
+    severity: number; // 0..10
+  };
+  writtenBy: AgentSource;
+  updatedAt: string;
+}
+
+export interface DataQualityFlags {
+  validNight: boolean;
+  sleepHours: number | null;
+  hrvCoveragePct: number | null;
+  baselineExcluded: boolean;
+  exclusionReason?: string;
+}
+
+export interface DailyGarminMetrics {
+  date: string; // YYYY-MM-DD (morning wake date)
+  syncedAt: string;
+  dataQuality: DataQualityFlags;
+  /** Overnight mean rMSSD in ms (nullable if watch not worn) */
+  hrvNightMs: number | null;
+  restingHr: number | null;
+  sleep: {
+    totalMinutes: number | null;
+    deepMinutes: number | null;
+    remMinutes: number | null;
+    lightMinutes: number | null;
+    awakeMinutes: number | null;
+    score: number | null;
+    /** Minutes relative to midnight (e.g. -30 = 23:30, +420 = 07:00) */
+    bedtimeMinFromMidnight: number | null;
+    waketimeMinFromMidnight: number | null;
+    /** Mid-sleep point in minutes after midnight (e.g. 210 = 03:30) */
+    midSleepMinFromMidnight: number | null;
+  };
+  stress: {
+    avg: number | null;
+    nightAvg: number | null;
+    highMinutes: number | null;
+    restMinutes: number | null;
+  };
+  bodyBattery: {
+    wake: number | null;
+    high: number | null;
+    low: number | null;
+    charged: number | null;
+    drained: number | null;
+  };
+  respirationNightBrpm?: number | null;
+  skinTempDeviationC?: number | null;
+  spo2NightAvg?: number | null;
+  steps: {
+    total: number;
+    workoutSteps: number;
+    /** True NEAT = max(0, total - workoutSteps) */
+    neatSteps: number;
+  };
+  weightKg?: number | null;
+  workouts: WorkoutSummary[];
+}
+
+export interface HooperCheckin {
+  morningDate: string; // YYYY-MM-DD
+  /** 1 = best / lowest burden, 7 = worst / highest burden */
+  sleep: number;
+  stress: number;
+  fatigue: number;
+  doms: number;
+  total: number; // 4..28
+  note?: string;
+  writtenBy: AgentSource;
+  updatedAt: string;
+  version: number;
+}
+
+export interface BehaviorEvent {
+  id: string;
+  /** Explicit date when behavior occurred (T-1 for last-night retro, T for daytime/evening) */
+  behaviorDate: string; // YYYY-MM-DD
+  tag: string;
+  dose?: string;
+  note?: string;
+  writtenBy: AgentSource;
+  updatedAt: string;
+}
+
+export interface HealthEvent {
+  id: string;
+  eventType: 'illness' | 'injury' | 'travel_jetlag' | 'medication' | 'vaccine';
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  baselineExcluded: boolean;
+  note?: string;
+  writtenBy: AgentSource;
+  updatedAt: string;
+}
+
+export interface BodyNutritionPulse {
+  date: string;
+  waistCm?: number;
+  bodyFatPct?: number;
+  proteinHit?: boolean;
+  hydrationOk?: boolean;
+  creatineActive?: boolean;
+  writtenBy: AgentSource;
+  updatedAt: string;
+}
+
+export interface AiConsultReview {
+  id: string;
+  date: string;
+  protocol: ExpertProtocolId;
+  sourceAgent: AgentSource;
+  title: string;
+  summary: string;
+  actionItems: string[];
+  /** Structured constraints so other models do not contradict ongoing plans */
+  activeConstraints: string[];
+  redFlags: string[];
+  createdAt: string;
+}
+
+export interface Nof1Experiment {
+  id: string;
+  title: string;
+  hypothesis: string;
+  startDate: string;
+  durationDays: number;
+  /** Strictly Tier-1 objective metric */
+  primaryMetric: 'ln_rmssd' | 'resting_hr' | 'sleep_tst' | 'mid_sleep_sd' | 'night_stress';
+  status: 'active' | 'completed' | 'aborted';
+  createdBy: AgentSource;
+  adherenceLog: Record<string, 'yes' | 'no' | 'partial'>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuditEntry {
+  id: string;
+  timestamp: string;
+  writtenBy: AgentSource;
+  tool: string;
+  targetPath: string;
+  diffSummary: string;
+  previousSnapshot?: unknown;
+  undone?: boolean;
+}
+
+export type ExpertProtocolId = 'daily' | 'stress' | 'pmc' | 'experiment' | 'longitudinal';
+
+export interface DailyVaultRecord {
+  date: string;
+  garmin: DailyGarminMetrics;
+  hooper?: HooperCheckin;
+  workoutContexts: WorkoutContext[];
+  behaviors: BehaviorEvent[];
+  bodyPulse?: BodyNutritionPulse;
+}
+
+export interface HrvDayAnalysis {
+  date: string;
+  hrvMs: number | null;
+  lnRmssd: number | null;
+  rhr: number | null;
+  rolling7dLn: number | null;
+  rolling7dMs: number | null;
+  cv7dPct: number | null;
+  baseline60dLnMean: number | null;
+  baseline60dLnSd: number | null;
+  swcLowLn: number | null;
+  swcHighLn: number | null;
+  swcLowMs: number | null;
+  swcHighMs: number | null;
+  rhrBaseline60dMean: number | null;
+  rhrBaseline60dSd: number | null;
+  hrvZScore: number | null;
+  rhrZScore: number | null;
+  quadrant: QuadrantCode;
+  validCount60d: number;
+  calibrationStage: CalibrationStage;
+  belowSwcConsecutiveDays: number;
+}
+
+export interface ClinicalRedFlag {
+  code: 'infection_fever' | 'cardiovascular' | 'sleep_apnea_spo2' | 'mental_burnout' | 'reds_energy';
+  severity: 'veto' | 'warning';
+  title: string;
+  detail: string;
+  guidance: string;
+}
+
+export interface ReadinessAssessment {
+  date: string;
+  light: ReadinessLight;
+  quadrant: QuadrantCode;
+  calibrationStage: CalibrationStage;
+  prescription: string;
+  signals: Array<{ tone: 'error' | 'warning' | 'success' | 'info'; title: string; detail: string }>;
+  redFlags: ClinicalRedFlag[];
+  divergence: {
+    status: 'aligned' | 'mild_neutral' | 'persistent_hidden_strain' | 'cognitive_overload' | 'no_hooper';
+    consecutiveDays: number;
+    message: string;
+  };
+  disclaimer: string;
+}
