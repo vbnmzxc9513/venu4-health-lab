@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AgentSource, ExpertProtocolId, PhysiologyProfile } from '@venu4/shared';
+import type { AgentSource, ExpertProtocolId, HealthEvent, PhysiologyProfile } from '@venu4/shared';
 import {
   buildLocalBundle,
   fetchDashboard,
@@ -10,6 +10,7 @@ import { AgentHub } from './components/AgentHub';
 import { AnalyticsView, type AnalyticsSubView } from './components/AnalyticsView';
 import { LogbookView } from './components/LogbookView';
 import { QuadrantChart } from './components/QuadrantChart';
+import { Sparkline } from './components/Sparkline';
 
 type TabId = 'today' | 'trends' | 'agent' | 'logbook';
 
@@ -22,12 +23,17 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [infoSheet, setInfoSheet] = useState<{ title: string; body: string } | null>(null);
 
-  // Local Hooper + sRPE form state
+  // Local Hooper + Activity-bound sRPE + Joint Pain state
   const [hooper, setHooper] = useState({ sleep: 3, stress: 5, fatigue: 4, doms: 4 });
   const [selectedTags, setSelectedTags] = useState<string[]>(['加班 / 高壓會議', '晚食 / 宵夜']);
+  const [selectedActivityId, setSelectedActivityId] = useState<string>('');
   const [srpe, setSrpe] = useState(7);
+  const [hasPain, setHasPain] = useState(false);
+  const [painLocation, setPainLocation] = useState('');
+  const [painSeverity, setPainSeverity] = useState(3);
+  const [workoutSavedMsg, setWorkoutSavedMsg] = useState(false);
 
-  useEffect(() => {
+  const loadInitial = () => {
     fetchDashboard().then((data) => {
       setBundle(data);
       const latest = data.records[data.records.length - 1];
@@ -42,7 +48,24 @@ export default function App() {
       if (latest?.behaviors.length) {
         setSelectedTags(latest.behaviors.map((b) => b.tag));
       }
+      // Find latest actual Garmin workout (today or yesterday) for activity-bound sRPE
+      const recentWorkouts = [
+        ...(data.records[data.records.length - 1]?.garmin.workouts ?? []),
+        ...(data.records[data.records.length - 2]?.garmin.workouts ?? []),
+      ];
+      if (recentWorkouts[0]) {
+        setSelectedActivityId(recentWorkouts[0].id);
+        const existingCtx = data.records
+          .slice(-2)
+          .flatMap((r) => r.workoutContexts)
+          .find((c) => c.activityId === recentWorkouts[0]!.id);
+        if (existingCtx) setSrpe(existingCtx.srpe);
+      }
     });
+  };
+
+  useEffect(() => {
+    loadInitial();
   }, []);
 
   if (!bundle) {
@@ -54,12 +77,20 @@ export default function App() {
   }
 
   const latestRec = bundle.records[bundle.records.length - 1]!;
-  const prevDate = bundle.records[bundle.records.length - 2]?.date ?? latestRec.date;
+  const prevRec = bundle.records[bundle.records.length - 2];
+  const prevDate = prevRec?.date ?? latestRec.date;
   const latestHrv = bundle.hrvSeries[bundle.hrvSeries.length - 1]!;
   const latestSrpe = bundle.srpeTrack[bundle.srpeTrack.length - 1]!;
   const activeExp = bundle.experiments.find((e) => e.status === 'active');
 
-  // Check Garmin Key expiry within 14 days
+  // Actual Garmin workouts from today + yesterday (supports multi-workout days!)
+  const recentWorkouts = [
+    ...latestRec.garmin.workouts,
+    ...(prevRec?.garmin.workouts ?? []),
+  ];
+  const activeWorkout =
+    recentWorkouts.find((w) => w.id === selectedActivityId) ?? recentWorkouts[0] ?? null;
+
   const daysUntilKeyExpiry = bundle.profile.garminKeyExpiresAt
     ? Math.ceil(
         (new Date(bundle.profile.garminKeyExpiresAt + 'T00:00:00Z').getTime() - Date.now()) /
@@ -132,6 +163,121 @@ export default function App() {
     setHooperOpen(false);
   };
 
+  const handleSaveWorkoutSrpe = async () => {
+    if (!activeWorkout) return;
+    const modality: 'strength' | 'aerobic' | 'mixed' =
+      activeWorkout.type === 'strength'
+        ? 'strength'
+        : activeWorkout.isAerobicEndurance
+          ? 'aerobic'
+          : 'mixed';
+    const painFlag =
+      hasPain && painLocation.trim()
+        ? { location: painLocation.trim(), severity: painSeverity }
+        : undefined;
+
+    await postRemoteIfConfigured('/api/workout-context', {
+      activityId: activeWorkout.id,
+      date: activeWorkout.date,
+      durationMinutes: activeWorkout.durationMinutes,
+      srpe,
+      modality,
+      painFlag,
+    });
+
+    refreshLocal((d) => {
+      const rec = d.records.find((r) => r.date === activeWorkout.date);
+      if (!rec) return;
+      const now = new Date().toISOString();
+      const entry = {
+        activityId: activeWorkout.id,
+        date: activeWorkout.date,
+        durationMinutes: activeWorkout.durationMinutes,
+        srpe,
+        modality,
+        painFlag,
+        writtenBy: 'web_ui' as const,
+        updatedAt: now,
+      };
+      const idx = rec.workoutContexts.findIndex((c) => c.activityId === activeWorkout.id);
+      if (idx >= 0) rec.workoutContexts[idx] = entry;
+      else rec.workoutContexts.push(entry);
+
+      d.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        timestamp: now,
+        writtenBy: 'web_ui',
+        tool: 'log_workout_context',
+        targetPath: `daily/${activeWorkout.date.slice(0, 4)}/${activeWorkout.date}.json`,
+        diffSummary: `記錄 ${activeWorkout.name} sRPE=${srpe}/10 (${srpe * activeWorkout.durationMinutes} AU)${painFlag ? ` · 刺痛(${painFlag.location} ${painFlag.severity}/10)` : ''}`,
+      });
+    });
+
+    setWorkoutSavedMsg(true);
+    setTimeout(() => setWorkoutSavedMsg(false), 1600);
+  };
+
+  const handleMarkUnworn = async (date: string) => {
+    await postRemoteIfConfigured('/api/mark-unworn', { date });
+    refreshLocal((d) => {
+      const rec = d.records.find((r) => r.date === date);
+      if (!rec) return;
+      rec.garmin.dataQuality.validNight = false;
+      rec.garmin.dataQuality.baselineExcluded = true;
+      rec.garmin.dataQuality.exclusionReason = '使用者標記昨夜未配戴';
+      d.auditLogs.unshift({
+        id: `aud-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        writtenBy: 'web_ui',
+        tool: 'mark_unworn_night',
+        targetPath: `daily/${date.slice(0, 4)}/${date}.json`,
+        diffSummary: `標記 ${date} 為未戴錶夜（已排除 60d SWC 基線）`,
+      });
+    });
+  };
+
+  const handleLogHealthEvent = async (event: Omit<HealthEvent, 'id' | 'updatedAt' | 'writtenBy'>) => {
+    await postRemoteIfConfigured('/api/health-event', event);
+    refreshLocal((d) => {
+      const now = new Date().toISOString();
+      d.healthEvents.unshift({
+        ...event,
+        id: `he-${Date.now()}`,
+        writtenBy: 'web_ui',
+        updatedAt: now,
+      });
+      if (event.baselineExcluded) {
+        for (const r of d.records) {
+          if (r.date >= event.startDate && r.date <= event.endDate) {
+            r.garmin.dataQuality.baselineExcluded = true;
+            r.garmin.dataQuality.exclusionReason = `${event.eventType}: ${event.note ?? '健康事件排除'}`;
+          }
+        }
+      }
+    });
+  };
+
+  const handleSaveBodyPulse = async (pulse: {
+    date: string;
+    waistCm?: number;
+    bodyFatPct?: number;
+    proteinHit: boolean;
+    hydrationOk: boolean;
+    creatineActive: boolean;
+  }) => {
+    await postRemoteIfConfigured('/api/body-pulse', pulse);
+    refreshLocal((d) => {
+      const rec = d.records.find((r) => r.date === pulse.date);
+      if (!rec) return;
+      rec.bodyPulse = {
+        ...rec.bodyPulse,
+        ...pulse,
+        writtenBy: 'web_ui',
+        updatedAt: new Date().toISOString(),
+      };
+    });
+  };
+
   const handleAdherence = async (adhered: 'yes' | 'no') => {
     if (!activeExp) return;
     await postRemoteIfConfigured('/api/experiment/adherence', {
@@ -153,38 +299,56 @@ export default function App() {
     partial_missing: { label: '○ 昨夜未戴錶（部分估算）', cls: 'text-[var(--muted)]' },
   }[bundle.readiness.light];
 
+  // 14-day series for Tab 1 Sparklines
+  const last14Hrv = bundle.hrvSeries.slice(-14);
+  const last14Rec = bundle.records.slice(-14);
+  const last14Srpe = bundle.srpeTrack.slice(-14);
+
   const kpiCards = [
     {
       id: 'hrv',
       subTarget: 'autonomic' as AnalyticsSubView,
       title: '夜間 ln(rMSSD)',
-      value: latestHrv.hrvMs ? `${latestHrv.hrvMs}` : '—',
+      value: latestHrv.hrvMs && latestRec.garmin.dataQuality.validNight ? `${latestHrv.hrvMs}` : '—',
       unit: 'ms',
       badge: `7d ${latestHrv.rolling7dMs?.toFixed(0) ?? '—'}ms`,
       sub: `CV% ${latestHrv.cv7dPct?.toFixed(1) ?? '—'}% · SWC ${latestHrv.swcLowMs?.toFixed(0) ?? '—'}–${latestHrv.swcHighMs?.toFixed(0) ?? '—'}`,
       info: '全面以自然對數 ln(rMSSD) 計算 60d SWC (±0.5 SD) 與 7d CV%（常態 2–8%）；僅 7d 均線或連續 ≥2 日跌破才觸發降階。',
+      spark: last14Hrv.map((h) => h.hrvMs),
+      bandLow: latestHrv.swcLowMs,
+      bandHigh: latestHrv.swcHighMs,
+      color: 'var(--chart-1)',
     },
     {
       id: 'rhr',
       subTarget: 'autonomic' as AnalyticsSubView,
       title: '靜息心率 RHR',
-      value: latestHrv.rhr ? `${latestHrv.rhr}` : '—',
+      value: latestHrv.rhr && latestRec.garmin.dataQuality.validNight ? `${latestHrv.rhr}` : '—',
       unit: 'bpm',
       badge: latestHrv.rhrZScore !== null ? `Z ${latestHrv.rhrZScore >= 0 ? '+' : ''}${latestHrv.rhrZScore.toFixed(1)}` : '校準',
       sub: `60d 基線 ${latestHrv.rhrBaseline60dMean?.toFixed(1) ?? '—'} bpm`,
       info: '若連續 ≥2 日高於基線 ≥+5 bpm 且 HRV Z ≤ -1.5，觸發感染預警紅旗 Veto。',
+      spark: last14Hrv.map((h) => h.rhr),
+      bandLow: latestHrv.rhrBaseline60dMean ? latestHrv.rhrBaseline60dMean - 1.5 : null,
+      bandHigh: latestHrv.rhrBaseline60dMean ? latestHrv.rhrBaseline60dMean + 1.5 : null,
+      color: 'var(--chart-2)',
     },
     {
       id: 'sleep',
       subTarget: 'sleep' as AnalyticsSubView,
       title: '睡眠與節律 (Tier-1)',
-      value: latestRec.garmin.sleep.totalMinutes
-        ? `${Math.floor(latestRec.garmin.sleep.totalMinutes / 60)}h ${latestRec.garmin.sleep.totalMinutes % 60}m`
-        : '—',
+      value:
+        latestRec.garmin.sleep.totalMinutes && latestRec.garmin.dataQuality.validNight
+          ? `${Math.floor(latestRec.garmin.sleep.totalMinutes / 60)}h ${latestRec.garmin.sleep.totalMinutes % 60}m`
+          : '—',
       unit: '',
       badge: `債 ${(bundle.sleep.tier1.asymmetricSleepDebtMinutes / 60).toFixed(1)}h`,
       sub: `Mid-sleep SD ±${bundle.sleep.tier1.midSleepSdMinutes14d ?? '—'}m`,
       info: '以總睡眠時間（TST）、非對稱滾動睡眠債與晝夜節律為 Tier-1 核心；光學 Deep/REM% 為 Tier-2 僅參考。',
+      spark: last14Rec.map((r) => (r.garmin.dataQuality.validNight && r.garmin.sleep.totalMinutes ? r.garmin.sleep.totalMinutes / 60 : null)),
+      bandLow: (bundle.profile.sleepTargetMinutes - 30) / 60,
+      bandHigh: (bundle.profile.sleepTargetMinutes + 30) / 60,
+      color: 'var(--chart-3)',
     },
     {
       id: 'srpe',
@@ -195,16 +359,24 @@ export default function App() {
       badge: `${latestSrpe.weeklyTotalAu} AU`,
       sub: latestSrpe.acwrGuardedReason ?? 'Uncoupled 安全帶 0.8–1.3',
       info: '軌道 A：所有活動統一用 Foster sRPE × 分鐘數計算 Uncoupled EWMA-ACWR，不與有氧 hrTSS 混算。',
+      spark: last14Srpe.map((s) => s.uncoupledAcwr),
+      bandLow: 0.8,
+      bandHigh: 1.3,
+      color: 'var(--chart-6)',
     },
     {
       id: 'stress',
       subTarget: 'lag' as AnalyticsSubView,
       title: '夜間恢復壓力',
-      value: latestRec.garmin.stress.nightAvg !== null ? `${latestRec.garmin.stress.nightAvg}` : '—',
+      value: latestRec.garmin.stress.nightAvg !== null && latestRec.garmin.dataQuality.validNight ? `${latestRec.garmin.stress.nightAvg}` : '—',
       unit: '夜均',
       badge: `BB +${latestRec.garmin.bodyBattery.charged ?? '—'}`,
       sub: `14d 夜間均壓 ${bundle.sleep.tier1.avgNightStress14d ?? '—'}`,
       info: '搭配昨夜行為回溯（T-1）計算相對 28 天滾動基線殘差之 T+1 影響矩陣。',
+      spark: last14Rec.map((r) => (r.garmin.dataQuality.validNight ? r.garmin.stress.nightAvg : null)),
+      bandLow: 15,
+      bandHigh: 25,
+      color: 'var(--chart-5)',
     },
     {
       id: 'body',
@@ -215,6 +387,10 @@ export default function App() {
       badge: bundle.body.weeklyChangePct !== null ? `${bundle.body.weeklyChangePct}%/wk` : '—',
       sub: `NEAT ${bundle.body.avgNeatSteps14d?.toLocaleString() ?? '—'} 步`,
       info: '真實 NEAT = 每日總步數 − 運動步數，避免一次慢跑掩蓋整天久坐節能補償。',
+      spark: last14Rec.map((r) => r.garmin.weightKg ?? null),
+      bandLow: null,
+      bandHigh: null,
+      color: 'var(--chart-4)',
     },
   ];
 
@@ -303,12 +479,29 @@ export default function App() {
         {tab === 'today' && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              {/* Hero Decision Card (Mobile First) */}
+              {/* Hero Decision Card */}
               <div className="order-1 lg:order-2 lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 flex flex-col justify-between gap-3">
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className={`text-xs font-semibold ${lightBadge.cls}`}>{lightBadge.label}</span>
-                    <span className="text-xs text-[var(--muted)]">校準：{bundle.readiness.calibrationStage}</span>
+                    <div className="flex items-center gap-1.5 text-xs">
+                      {latestRec.garmin.dataQuality.validNight && (
+                        <button
+                          type="button"
+                          onClick={() => handleMarkUnworn(latestRec.date)}
+                          className="px-2 py-1 rounded border border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)] cursor-pointer"
+                        >
+                          標記未戴錶
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setTab('logbook')}
+                        className="px-2 py-1 rounded border border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)] cursor-pointer"
+                      >
+                        + 生病/事件
+                      </button>
+                    </div>
                   </div>
                   <p className="text-sm leading-relaxed">{bundle.readiness.prescription}</p>
                 </div>
@@ -337,7 +530,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Layer 2: Active Experiment + Collapsible 7-tap Hooper */}
+              {/* Layer 2: Active Experiment + Collapsible Hooper & Multi-Workout sRPE */}
               <div className="order-2 lg:order-3 lg:col-span-12 space-y-3">
                 {activeExp && (
                   <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -384,7 +577,7 @@ export default function App() {
                     className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-left cursor-pointer"
                   >
                     <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <strong className="text-sm">每日專業微評估（Hooper ＋ 昨夜回溯 T-1）</strong>
+                      <strong className="text-sm">每日專業微評估（Hooper ＋ 活動綁定 sRPE ＋ 昨夜 T-1）</strong>
                       <span className="px-2 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] tabular-nums">
                         {latestRec.hooper ? `${latestRec.hooper.total}/28 · ${latestRec.hooper.writtenBy}` : '尚未打卡'}
                       </span>
@@ -394,6 +587,7 @@ export default function App() {
 
                   {hooperOpen && (
                     <div className="px-4 pb-4 pt-2 border-t border-[var(--border)] space-y-4 text-xs">
+                      {/* 7-tap Hooper */}
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         {(
                           [
@@ -433,6 +627,7 @@ export default function App() {
                         <span className="text-[var(--muted)]">{bundle.readiness.divergence.message}</span>
                       </div>
 
+                      {/* T-1 Behavior Tags */}
                       <div className="space-y-2">
                         <div className="font-semibold">昨夜行為回溯（歸屬昨日 {prevDate} · 影響今早恢復）</div>
                         <div className="flex flex-wrap gap-2">
@@ -460,35 +655,107 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-2">
-                        <div className="flex justify-between">
-                          <strong>活動綁定 sRPE（完整 0–10）</strong>
-                          <span className="font-mono text-[var(--primary)] font-semibold">預估負荷 {srpe * 50} AU</span>
-                        </div>
-                        <div className="grid grid-cols-11 gap-1">
-                          {Array.from({ length: 11 }, (_, n) => (
-                            <button
-                              key={n}
-                              type="button"
-                              onClick={() => setSrpe(n)}
-                              className={`h-9 rounded font-mono border cursor-pointer ${
-                                srpe === n ? 'bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)]' : 'bg-[var(--card)] border-[var(--border)]'
-                              }`}
-                            >
-                              {n}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
                       <div className="flex justify-end">
                         <button
                           type="button"
                           onClick={handleSaveHooper}
                           className="px-4 py-2 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] font-medium cursor-pointer"
                         >
-                          儲存並同步至 Google Drive
+                          儲存 Hooper 與昨夜標籤
                         </button>
+                      </div>
+
+                      {/* Activity-Bound sRPE & Joint Pain Form */}
+                      <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <strong>活動綁定 sRPE（完整 0–10 · 支援一日多練）</strong>
+                          {activeWorkout && (
+                            <span className="font-mono text-[var(--primary)] font-semibold tabular-nums">
+                              負荷 = {srpe * activeWorkout.durationMinutes} AU
+                            </span>
+                          )}
+                        </div>
+
+                        {recentWorkouts.length > 0 && activeWorkout ? (
+                          <>
+                            <div className="flex flex-wrap gap-1.5">
+                              {recentWorkouts.map((w) => (
+                                <button
+                                  key={w.id}
+                                  type="button"
+                                  onClick={() => setSelectedActivityId(w.id)}
+                                  className={`px-2.5 py-1.5 rounded-lg border cursor-pointer ${
+                                    activeWorkout.id === w.id
+                                      ? 'bg-[var(--secondary)] text-[var(--secondary-fg)] border-[var(--primary)] font-medium'
+                                      : 'bg-[var(--card)] border-[var(--border)] text-[var(--muted)]'
+                                  }`}
+                                >
+                                  {w.date.slice(5)} · {w.name} ({w.durationMinutes}m)
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="grid grid-cols-11 gap-1">
+                              {Array.from({ length: 11 }, (_, n) => (
+                                <button
+                                  key={n}
+                                  type="button"
+                                  onClick={() => setSrpe(n)}
+                                  className={`h-9 rounded font-mono border cursor-pointer ${
+                                    srpe === n
+                                      ? 'bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-bold'
+                                      : 'bg-[var(--card)] border-[var(--border)]'
+                                  }`}
+                                >
+                                  {n}
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <label className="flex items-center gap-2 cursor-pointer text-[var(--muted)]">
+                                <input
+                                  type="checkbox"
+                                  checked={hasPain}
+                                  onChange={(e) => setHasPain(e.target.checked)}
+                                />
+                                <span>記錄關節／肌肉刺痛（區分正常 DOMS 與受傷前兆）</span>
+                              </label>
+                              <button
+                                type="button"
+                                onClick={handleSaveWorkoutSrpe}
+                                className="px-3.5 py-1.5 rounded-lg bg-[var(--secondary)] text-[var(--secondary-fg)] font-medium cursor-pointer"
+                              >
+                                {workoutSavedMsg ? '已寫入活動負荷 ✓' : '儲存此活動 sRPE'}
+                              </button>
+                            </div>
+
+                            {hasPain && (
+                              <div className="grid grid-cols-2 gap-2 pt-1">
+                                <input
+                                  type="text"
+                                  placeholder="刺痛部位（例如：左膝外側、右肩前側）"
+                                  value={painLocation}
+                                  onChange={(e) => setPainLocation(e.target.value)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)]"
+                                />
+                                <label className="flex items-center gap-2">
+                                  <span>程度 {painSeverity}/10</span>
+                                  <input
+                                    type="range"
+                                    min={1}
+                                    max={10}
+                                    value={painSeverity}
+                                    onChange={(e) => setPainSeverity(Number(e.target.value))}
+                                    className="flex-1"
+                                  />
+                                </label>
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <div className="text-[var(--muted)]">近兩日尚未同步到 Garmin 運動紀錄（休息日）。</div>
+                        )}
                       </div>
                     </div>
                   )}
@@ -504,7 +771,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* Layer 4: 6 Core KPI Cards (Mobile 2-col, click to drill to Tab 2) */}
+            {/* Layer 4: 6 Core KPI Cards with 14d Sparklines */}
             <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
               {kpiCards.map((c) => (
                 <div
@@ -538,6 +805,13 @@ export default function App() {
                     </span>
                   </div>
                   {labMode && <div className="text-xs text-[var(--muted)] truncate">{c.sub}</div>}
+                  <Sparkline
+                    values={c.spark}
+                    bandLow={c.bandLow}
+                    bandHigh={c.bandHigh}
+                    color={c.color}
+                    label={c.title}
+                  />
                 </div>
               ))}
             </div>
@@ -546,7 +820,12 @@ export default function App() {
 
         {/* TAB 2: ANALYTICS */}
         {tab === 'trends' && (
-          <AnalyticsView bundle={bundle} subView={trendSub} onChangeSubView={setTrendSub} />
+          <AnalyticsView
+            bundle={bundle}
+            subView={trendSub}
+            onChangeSubView={setTrendSub}
+            onSaveBodyPulse={handleSaveBodyPulse}
+          />
         )}
 
         {/* TAB 3: AGENT HUB */}
@@ -597,6 +876,38 @@ export default function App() {
               });
             }}
             onTriggerBackfill={() => handleSync(90)}
+            onServerReconnected={loadInitial}
+            onLogHealthEvent={handleLogHealthEvent}
+            onMarkUnworn={handleMarkUnworn}
+            onRetroSaveCheckin={async ({ morningDate, hooper: h, behaviorDate, tags }) => {
+              const behaviors = tags.map((tag) => ({ behaviorDate, tag }));
+              await postRemoteIfConfigured('/api/checkin', {
+                morningDate,
+                hooper: h,
+                behaviors,
+                writtenBy: 'web_ui',
+              });
+              refreshLocal((d) => {
+                const rec = d.records.find((r) => r.date === morningDate);
+                if (!rec) return;
+                const now = new Date().toISOString();
+                rec.hooper = {
+                  morningDate,
+                  ...h,
+                  total: h.sleep + h.stress + h.fatigue + h.doms,
+                  writtenBy: 'web_ui',
+                  updatedAt: now,
+                  version: (rec.hooper?.version ?? 0) + 1,
+                };
+                rec.behaviors = behaviors.map((b, i) => ({
+                  id: `beh-retro-${Date.now()}-${i}`,
+                  behaviorDate: b.behaviorDate,
+                  tag: b.tag,
+                  writtenBy: 'web_ui',
+                  updatedAt: now,
+                }));
+              });
+            }}
           />
         )}
       </div>
@@ -625,7 +936,7 @@ export default function App() {
         ))}
       </nav>
 
-      {/* Zero-Layout-Shift Bottom Sheet / Modal for ? explanations */}
+      {/* Bottom Sheet / Modal for ? Scientific Explanations */}
       {infoSheet && (
         <div
           onClick={() => setInfoSheet(null)}

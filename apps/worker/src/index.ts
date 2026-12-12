@@ -142,6 +142,47 @@ export default {
       return jsonResponse({ saved: true, audit }, env);
     }
 
+    // Health Event (Illness / Injury / Travel baseline exclusion)
+    if (path === '/api/health-event' && request.method === 'POST') {
+      const body = (await request.json()) as {
+        eventType: 'illness' | 'injury' | 'travel_jetlag' | 'medication' | 'vaccine';
+        startDate: string;
+        endDate: string;
+        baselineExcluded?: boolean;
+        note?: string;
+      };
+      const res = await vault.writeHealthEvent({
+        eventType: body.eventType,
+        startDate: body.startDate,
+        endDate: body.endDate,
+        baselineExcluded: body.baselineExcluded !== false,
+        note: body.note,
+        writtenBy: 'web_ui',
+      });
+      return jsonResponse({ saved: true, ...res }, env);
+    }
+
+    // Body & Nutrition Pulse
+    if (path === '/api/body-pulse' && request.method === 'POST') {
+      const body = (await request.json()) as {
+        date: string;
+        waistCm?: number;
+        bodyFatPct?: number;
+        proteinHit?: boolean;
+        hydrationOk?: boolean;
+        creatineActive?: boolean;
+      };
+      const audit = await vault.writeBodyPulse({ ...body, writtenBy: 'web_ui' });
+      return jsonResponse({ saved: true, audit }, env);
+    }
+
+    // Mark Unworn Night
+    if (path === '/api/mark-unworn' && request.method === 'POST') {
+      const body = (await request.json()) as { date: string };
+      const audit = await vault.markUnwornNight(body.date, 'web_ui');
+      return jsonResponse({ saved: true, audit }, env);
+    }
+
     // Manual Paste-Back AI Review
     if (path === '/api/review' && request.method === 'POST') {
       const body = (await request.json()) as {

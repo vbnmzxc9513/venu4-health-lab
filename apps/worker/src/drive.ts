@@ -458,6 +458,24 @@ export class GoogleDriveVault {
     return audit;
   }
 
+  /** Controlled Write: Mark a night as unworn so it never pollutes 60d SWC baseline */
+  async markUnwornNight(date: string, writtenBy: AgentSource): Promise<AuditEntry> {
+    await this.loadState();
+    const rec = this.memoryState.records.find((r) => r.date === date);
+    if (!rec) throw new Error(`Record for date ${date} not found`);
+    rec.garmin.dataQuality.validNight = false;
+    rec.garmin.dataQuality.baselineExcluded = true;
+    rec.garmin.dataQuality.exclusionReason = '使用者標記昨夜未配戴';
+    const audit = this.pushAudit({
+      writtenBy,
+      tool: 'mark_unworn_night',
+      targetPath: `daily/${date.slice(0, 4)}/${date}.json`,
+      diffSummary: `標記 ${date} 為未戴錶夜（已排除 60d SWC 基線）`,
+    });
+    await this.persistState();
+    return audit;
+  }
+
   /** Controlled Write 5: Save AI Consult Review (Cross-model shared memory) */
   async saveAiReview(review: Omit<AiConsultReview, 'id' | 'createdAt'>): Promise<AiConsultReview> {
     await this.loadState();

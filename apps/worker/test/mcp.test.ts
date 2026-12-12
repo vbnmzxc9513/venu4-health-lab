@@ -66,4 +66,40 @@ describe('@venu4/worker Remote MCP & Garmin chunking', () => {
     const afterUndo = await vault.computeDashboardBundle();
     expect(afterUndo.records[afterUndo.records.length - 1]!.hooper?.total).toBe(origHooperTotal);
   });
+
+  it('supports health events baseline exclusion, body pulse logging, and markUnwornNight', async () => {
+    const vault = new GoogleDriveVault({});
+    const initial = await vault.computeDashboardBundle();
+    const latestDate = initial.records[initial.records.length - 1]!.date;
+
+    await vault.writeBodyPulse({
+      date: latestDate,
+      waistCm: 79.2,
+      proteinHit: true,
+      hydrationOk: true,
+      creatineActive: true,
+      writtenBy: 'web_ui',
+    });
+
+    await vault.writeHealthEvent({
+      eventType: 'illness',
+      startDate: latestDate,
+      endDate: latestDate,
+      baselineExcluded: true,
+      note: '輕微感冒',
+      writtenBy: 'web_ui',
+    });
+
+    const afterEvent = await vault.computeDashboardBundle();
+    expect(afterEvent.body.latestWaistCm).toBe(79.2);
+    expect(afterEvent.records[afterEvent.records.length - 1]!.garmin.dataQuality.baselineExcluded).toBe(true);
+    expect(afterEvent.readiness.redFlags.some((f) => f.code === 'infection_fever')).toBe(true);
+
+    const prevDate = initial.records[initial.records.length - 2]!.date;
+    await vault.markUnwornNight(prevDate, 'web_ui');
+    const afterUnworn = await vault.computeDashboardBundle();
+    const unwornRec = afterUnworn.records.find((r) => r.date === prevDate)!;
+    expect(unwornRec.garmin.dataQuality.validNight).toBe(false);
+    expect(unwornRec.garmin.dataQuality.baselineExcluded).toBe(true);
+  });
 });
