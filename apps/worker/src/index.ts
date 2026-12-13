@@ -1,8 +1,14 @@
 import type { AgentSource, ExpertProtocolId, PhysiologyProfile } from '@venu4/shared';
-import { GoogleDriveVault } from './drive.js';
+import { GoogleDriveVault, VersionConflictError } from './drive.js';
 import type { WorkerEnv } from './env.js';
 import { GarminPersonalApiClient } from './garmin.js';
+import { VaultKvStore } from './kv.js';
 import { handleMcpJsonRpc } from './mcp.js';
+import {
+  buildWwwAuthenticateHeader,
+  handleOAuthRequest,
+  verifyBearerAuthorization,
+} from './oauth.js';
 
 function corsHeaders(env: WorkerEnv): Record<string, string> {
   return {
@@ -12,21 +18,20 @@ function corsHeaders(env: WorkerEnv): Record<string, string> {
   };
 }
 
-function jsonResponse(data: unknown, env: WorkerEnv, status = 200): Response {
+function jsonResponse(
+  data: unknown,
+  env: WorkerEnv,
+  status = 200,
+  extraHeaders: Record<string, string> = {}
+): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       ...corsHeaders(env),
+      ...extraHeaders,
     },
   });
-}
-
-function isAuthorized(req: Request, env: WorkerEnv): boolean {
-  // When API_ACCESS_TOKEN is configured in production, require Bearer token on all /api & /mcp routes
-  if (!env.API_ACCESS_TOKEN) return true;
-  const auth = req.headers.get('Authorization') ?? '';
-  return auth === `Bearer ${env.API_ACCESS_TOKEN}`;
 }
 
 export default {
@@ -37,6 +42,13 @@ export default {
 
     const url = new URL(request.url);
     const path = url.pathname;
+    const kv = new VaultKvStore(env);
+
+    // Public OAuth 2.0 Discovery, Dynamic Client Registration (DCR) & PKCE Authorization Server
+    const oauthRes = await handleOAuthRequest(request, env, kv);
+    if (oauthRes) {
+      return oauthRes;
+    }
 
     if (path === '/api/health') {
       return jsonResponse(
@@ -47,19 +59,25 @@ export default {
           driveConfigured: Boolean(
             env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.GOOGLE_REFRESH_TOKEN
           ),
+          kvConfigured: kv.isPersistent,
+          oauthEnabled: Boolean(env.GOOGLE_CLIENT_ID || env.API_ACCESS_TOKEN),
           mcpEndpoint: `${url.origin}/mcp`,
+          oauthMetadata: `${url.origin}/.well-known/oauth-authorization-server`,
         },
         env
       );
     }
 
-    if (!isAuthorized(request, env)) {
-      return jsonResponse({ error: 'Unauthorized' }, env, 401);
+    const authCheck = await verifyBearerAuthorization(request, env, kv);
+    if (!authCheck.authorized) {
+      const extra: Record<string, string> =
+        path === '/mcp' ? { 'WWW-Authenticate': buildWwwAuthenticateHeader(url.origin) } : {};
+      return jsonResponse({ error: 'Unauthorized' }, env, 401, extra);
     }
 
-    const vault = new GoogleDriveVault(env);
+    const vault = new GoogleDriveVault(env, kv);
     const garminClient = env.GARMIN_PERSONAL_API_KEY
-      ? new GarminPersonalApiClient(env.GARMIN_PERSONAL_API_KEY, env.GARMIN_BASE_URL)
+      ? new GarminPersonalApiClient(env.GARMIN_PERSONAL_API_KEY, env.GARMIN_BASE_URL, kv)
       : null;
 
     // Remote MCP Server (Streamable HTTP JSON-RPC 2.0)
@@ -70,6 +88,7 @@ export default {
             name: 'venu4-health-lab-mcp',
             transport: 'streamable-http',
             status: 'ready',
+            authenticatedAs: authCheck.subject,
           },
           env
         );
@@ -84,6 +103,26 @@ export default {
         const result = await handleMcpJsonRpc(body, vault, garminClient);
         return jsonResponse(result, env);
       }
+    }
+
+    // Garmin Personal API Endpoint Diagnostics
+    if (path === '/api/garmin-diagnose' && request.method === 'GET') {
+      if (!garminClient) {
+        return jsonResponse(
+          {
+            ok: false,
+            checkedDate: new Date(Date.now() - 86_400_000).toISOString().slice(0, 10),
+            tokenExchanged: false,
+            tokenSource: 'failed',
+            tokenError: 'GARMIN_PERSONAL_API_KEY 尚未設定，無法執行實機診斷',
+            endpoints: [],
+          },
+          env
+        );
+      }
+      const refDate = url.searchParams.get('date') ?? undefined;
+      const report = await garminClient.diagnose(refDate);
+      return jsonResponse(report, env);
     }
 
     // Dashboard Bundle
@@ -111,21 +150,44 @@ export default {
       return jsonResponse({ synced: true, start, end, updated }, env);
     }
 
-    // Hooper + T-1/T Check-in
+    // Hooper + T-1/T Check-in (with Optimistic Concurrency 409 Conflict Guard)
     if (path === '/api/checkin' && request.method === 'POST') {
       const body = (await request.json()) as {
         morningDate: string;
         hooper?: { sleep?: number; stress?: number; fatigue?: number; doms?: number; note?: string };
         behaviors?: Array<{ behaviorDate: string; tag: string; dose?: string; note?: string }>;
         writtenBy?: AgentSource;
+        expectedVersion?: number;
+        forceOverwrite?: boolean;
       };
-      const res = await vault.writeDailyCheckin({
-        morningDate: body.morningDate,
-        hooper: body.hooper,
-        behaviors: body.behaviors,
-        writtenBy: body.writtenBy ?? 'web_ui',
-      });
-      return jsonResponse(res, env);
+      try {
+        const res = await vault.writeDailyCheckin({
+          morningDate: body.morningDate,
+          hooper: body.hooper,
+          behaviors: body.behaviors,
+          writtenBy: body.writtenBy ?? 'web_ui',
+          expectedVersion: body.expectedVersion,
+          forceOverwrite: body.forceOverwrite,
+        });
+        return jsonResponse(res, env);
+      } catch (err) {
+        if (err instanceof VersionConflictError) {
+          return jsonResponse(
+            {
+              conflict: true,
+              error: err.message,
+              morningDate: err.morningDate,
+              expectedVersion: err.expectedVersion,
+              remoteVersion: err.remoteVersion,
+              remoteHooper: err.remoteHooper,
+              remoteBehaviors: err.remoteBehaviors,
+            },
+            env,
+            409
+          );
+        }
+        throw err;
+      }
     }
 
     // Workout sRPE Context
@@ -244,8 +306,9 @@ export default {
   /** Scheduled Cloudflare Cron Trigger (08:00, 13:00, 22:00 UTC+8) */
   async scheduled(_controller: ScheduledController, env: WorkerEnv): Promise<void> {
     if (!env.GARMIN_PERSONAL_API_KEY) return;
-    const vault = new GoogleDriveVault(env);
-    const garmin = new GarminPersonalApiClient(env.GARMIN_PERSONAL_API_KEY, env.GARMIN_BASE_URL);
+    const kv = new VaultKvStore(env);
+    const vault = new GoogleDriveVault(env, kv);
+    const garmin = new GarminPersonalApiClient(env.GARMIN_PERSONAL_API_KEY, env.GARMIN_BASE_URL, kv);
     const end = new Date().toISOString().slice(0, 10);
     const startDt = new Date();
     startDt.setUTCDate(startDt.getUTCDate() - 2);

@@ -3,7 +3,9 @@ import type { AgentSource, ExpertProtocolId, HealthEvent, PhysiologyProfile } fr
 import {
   buildLocalBundle,
   fetchDashboard,
+  postCheckinWithConflictHandling,
   postRemoteIfConfigured,
+  type CheckinConflictPayload,
   type DashboardBundle,
 } from './api';
 import { AgentHub } from './components/AgentHub';
@@ -22,6 +24,11 @@ export default function App() {
   const [hooperOpen, setHooperOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [infoSheet, setInfoSheet] = useState<{ title: string; body: string } | null>(null);
+  const [conflictModal, setConflictModal] = useState<{
+    payload: CheckinConflictPayload;
+    localHooper: { sleep: number; stress: number; fatigue: number; doms: number };
+    localBehaviors: Array<{ behaviorDate: string; tag: string }>;
+  } | null>(null);
 
   // Local Hooper + Activity-bound sRPE + Joint Pain state
   const [hooper, setHooper] = useState({ sleep: 3, stress: 5, fatigue: 4, doms: 4 });
@@ -121,28 +128,21 @@ export default function App() {
     setSyncing(false);
   };
 
-  const handleSaveHooper = async () => {
-    const behaviors = selectedTags.map((tag) => ({
-      behaviorDate: prevDate,
-      tag,
-    }));
-    await postRemoteIfConfigured('/api/checkin', {
-      morningDate: latestRec.date,
-      hooper,
-      behaviors,
-      writtenBy: 'web_ui',
-    });
-
+  const applyLocalHooper = (
+    nextHooper: { sleep: number; stress: number; fatigue: number; doms: number; note?: string },
+    behaviors: Array<{ behaviorDate: string; tag: string }>,
+    baseVersion?: number
+  ) => {
     refreshLocal((d) => {
       const rec = d.records[d.records.length - 1]!;
       const now = new Date().toISOString();
       rec.hooper = {
         morningDate: rec.date,
-        ...hooper,
-        total: hooper.sleep + hooper.stress + hooper.fatigue + hooper.doms,
+        ...nextHooper,
+        total: nextHooper.sleep + nextHooper.stress + nextHooper.fatigue + nextHooper.doms,
         writtenBy: 'web_ui',
         updatedAt: now,
-        version: (rec.hooper?.version ?? 0) + 1,
+        version: (baseVersion ?? rec.hooper?.version ?? 0) + 1,
       };
       rec.behaviors = behaviors.map((b, i) => ({
         id: `beh-${Date.now()}-${i}`,
@@ -160,6 +160,72 @@ export default function App() {
         diffSummary: `更新 Hooper=${rec.hooper.total}/28，昨夜標籤 ${behaviors.length} 項`,
       });
     });
+  };
+
+  const handleSaveHooper = async () => {
+    const behaviors = selectedTags.map((tag) => ({
+      behaviorDate: prevDate,
+      tag,
+    }));
+    const res = await postCheckinWithConflictHandling({
+      morningDate: latestRec.date,
+      hooper,
+      behaviors,
+      writtenBy: 'web_ui',
+      expectedVersion: latestRec.hooper?.version,
+    });
+
+    if (res.status === 'conflict') {
+      setConflictModal({
+        payload: res.payload,
+        localHooper: { ...hooper },
+        localBehaviors: behaviors,
+      });
+      return;
+    }
+
+    applyLocalHooper(hooper, behaviors);
+    setHooperOpen(false);
+  };
+
+  const resolveConflict = async (mode: 'smart_merge' | 'overwrite' | 'reload') => {
+    if (!conflictModal) return;
+    if (mode === 'reload') {
+      setConflictModal(null);
+      setHooperOpen(false);
+      loadInitial();
+      return;
+    }
+
+    const { payload, localHooper, localBehaviors } = conflictModal;
+    const mergedBehaviors =
+      mode === 'smart_merge'
+        ? [
+            ...payload.remoteBehaviors.map((b) => ({ behaviorDate: b.behaviorDate, tag: b.tag })),
+            ...localBehaviors.filter(
+              (lb) =>
+                !payload.remoteBehaviors.some(
+                  (rb) => rb.behaviorDate === lb.behaviorDate && rb.tag === lb.tag
+                )
+            ),
+          ]
+        : localBehaviors;
+
+    const mergedHooper =
+      mode === 'smart_merge'
+        ? { ...localHooper, note: payload.remoteHooper.note }
+        : localHooper;
+
+    await postCheckinWithConflictHandling({
+      morningDate: payload.morningDate,
+      hooper: mergedHooper,
+      behaviors: mergedBehaviors,
+      writtenBy: 'web_ui',
+      forceOverwrite: true,
+    });
+
+    applyLocalHooper(mergedHooper, mergedBehaviors, payload.remoteVersion);
+    setConflictModal(null);
     setHooperOpen(false);
   };
 
@@ -953,6 +1019,85 @@ export default function App() {
               </button>
             </div>
             <p className="text-[var(--muted)] whitespace-pre-line leading-relaxed">{infoSheet.body}</p>
+          </div>
+        </div>
+      )}
+
+      {/* 409 Optimistic Concurrency Conflict Merge Modal */}
+      {conflictModal && (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full sm:max-w-lg bg-[var(--card)] border border-[var(--warning)] rounded-t-2xl sm:rounded-2xl p-5 space-y-3.5 text-xs">
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-[var(--warning)]">
+                ⚠ 偵測到多端寫入版本衝突（HTTP 409）
+              </h3>
+              <p className="text-[var(--muted)] leading-relaxed">
+                {conflictModal.payload.morningDate} 的主觀紀錄已被{' '}
+                <strong>{conflictModal.payload.remoteHooper.writtenBy}</strong> 更新至{' '}
+                <code className="font-mono">v{conflictModal.payload.remoteVersion}</code>
+                （你編輯中的是 <code className="font-mono">v{conflictModal.payload.expectedVersion}</code>）。
+                為避免靜默覆寫，請選擇合併方式：
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-1">
+                <div className="font-semibold text-[var(--muted)]">
+                  遠端版本 ({conflictModal.payload.remoteHooper.writtenBy})
+                </div>
+                <div className="font-mono">
+                  睡 {conflictModal.payload.remoteHooper.sleep} · 壓 {conflictModal.payload.remoteHooper.stress} · 疲{' '}
+                  {conflictModal.payload.remoteHooper.fatigue} · 痠 {conflictModal.payload.remoteHooper.doms}（總{' '}
+                  {conflictModal.payload.remoteHooper.total}/28）
+                </div>
+                {conflictModal.payload.remoteHooper.note && (
+                  <div className="text-[var(--muted)] truncate">備註：{conflictModal.payload.remoteHooper.note}</div>
+                )}
+                <div className="text-[var(--muted)]">
+                  標籤：{conflictModal.payload.remoteBehaviors.map((b) => `#${b.tag}`).join(' ') || '無'}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--primary)] space-y-1">
+                <div className="font-semibold text-[var(--primary)]">你目前編輯的版本</div>
+                <div className="font-mono">
+                  睡 {conflictModal.localHooper.sleep} · 壓 {conflictModal.localHooper.stress} · 疲{' '}
+                  {conflictModal.localHooper.fatigue} · 痠 {conflictModal.localHooper.doms}（總{' '}
+                  {conflictModal.localHooper.sleep +
+                    conflictModal.localHooper.stress +
+                    conflictModal.localHooper.fatigue +
+                    conflictModal.localHooper.doms}
+                  /28）
+                </div>
+                <div className="text-[var(--muted)]">
+                  標籤：{conflictModal.localBehaviors.map((b) => `#${b.tag}`).join(' ') || '無'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => resolveConflict('smart_merge')}
+                className="flex-1 py-2.5 px-3 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] font-medium cursor-pointer"
+              >
+                智慧合併（保留遠端備註/標籤＋套用我的分數）
+              </button>
+              <button
+                type="button"
+                onClick={() => resolveConflict('overwrite')}
+                className="py-2.5 px-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] font-medium cursor-pointer"
+              >
+                以我的版本覆蓋
+              </button>
+              <button
+                type="button"
+                onClick={() => resolveConflict('reload')}
+                className="py-2.5 px-3 rounded-lg text-[var(--muted)] cursor-pointer"
+              >
+                載入遠端
+              </button>
+            </div>
           </div>
         </div>
       )}

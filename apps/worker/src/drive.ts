@@ -22,6 +22,7 @@ import {
   generateDemoDataset,
 } from '@venu4/shared';
 import type { WorkerEnv } from './env.js';
+import type { VaultKvStore } from './kv.js';
 
 export interface VaultState {
   profile: PhysiologyProfile;
@@ -33,16 +34,105 @@ export interface VaultState {
   storageMode: 'google_drive' | 'memory_demo';
 }
 
+export class VersionConflictError extends Error {
+  readonly statusCode = 409;
+  readonly morningDate: string;
+  readonly expectedVersion: number;
+  readonly remoteVersion: number;
+  readonly remoteHooper: HooperCheckin;
+  readonly remoteBehaviors: BehaviorEvent[];
+
+  constructor(params: {
+    morningDate: string;
+    expectedVersion: number;
+    remoteHooper: HooperCheckin;
+    remoteBehaviors: BehaviorEvent[];
+  }) {
+    super(
+      `版本衝突：${params.morningDate} 的主觀紀錄已被 ${params.remoteHooper.writtenBy} 更新至 v${params.remoteHooper.version}（預期 v${params.expectedVersion}）`
+    );
+    this.name = 'VersionConflictError';
+    this.morningDate = params.morningDate;
+    this.expectedVersion = params.expectedVersion;
+    this.remoteVersion = params.remoteHooper.version;
+    this.remoteHooper = params.remoteHooper;
+    this.remoteBehaviors = params.remoteBehaviors;
+  }
+}
+
+/**
+ * Pure helper to generate LLM-friendly monthly archive Markdown (saved to GarminHealthVault/llm_library/monthly_YYYY-MM.md).
+ */
+export function renderMonthlyMarkdown(records: DailyVaultRecord[], yearMonth: string): string {
+  const monthRecs = records
+    .filter((r) => r.date.startsWith(yearMonth))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const validHrv = monthRecs
+    .map((r) => r.garmin.hrvNightMs)
+    .filter((v): v is number => v !== null && v > 0);
+  const validRhr = monthRecs
+    .map((r) => r.garmin.restingHr)
+    .filter((v): v is number => v !== null && v > 0);
+  const validSleep = monthRecs
+    .map((r) => r.garmin.sleep.totalMinutes)
+    .filter((v): v is number => v !== null && v > 0);
+  const neatValues = monthRecs.map((r) => r.garmin.steps.neatSteps);
+
+  const avg = (arr: number[]) =>
+    arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
+
+  const avgHrv = avg(validHrv);
+  const avgRhr = avg(validRhr);
+  const avgSleepMin = avg(validSleep);
+  const avgNeat = avg(neatValues);
+
+  let totalWorkouts = 0;
+  let totalSrpeAu = 0;
+  let excludedNights = 0;
+  for (const r of monthRecs) {
+    totalWorkouts += r.garmin.workouts.length;
+    totalSrpeAu += r.workoutContexts.reduce((s, w) => s + w.srpe * w.durationMinutes, 0);
+    if (r.garmin.dataQuality.baselineExcluded) excludedNights += 1;
+  }
+
+  const rows = monthRecs.map((r) => {
+    const sleepH =
+      r.garmin.sleep.totalMinutes !== null ? `${(r.garmin.sleep.totalMinutes / 60).toFixed(1)}h` : '—';
+    const tags = r.behaviors.map((b) => `${b.tag}(${b.behaviorDate})`).join(', ');
+    const noteParts = [tags, r.hooper?.note].filter(Boolean).join(' · ') || '—';
+    const flag = r.garmin.dataQuality.baselineExcluded ? ' [排除]' : '';
+    return `| ${r.date}${flag} | ${r.garmin.hrvNightMs ?? '—'} | ${r.garmin.restingHr ?? '—'} | ${sleepH} | ${r.garmin.stress.avg ?? '—'} | ${r.garmin.steps.neatSteps} | ${r.hooper?.total ?? '—'} | ${noteParts} |`;
+  });
+
+  return [
+    `# Venu 4 Health Lab — 月度歷史歸檔 (${yearMonth})`,
+    '',
+    `- **涵蓋天數**：${monthRecs.length} 天（基線排除 ${excludedNights} 天）`,
+    `- **月均 HRV (rMSSD)**：${avgHrv !== null ? `${avgHrv.toFixed(1)} ms` : '—'} | **月均靜息心率 (RHR)**：${avgRhr !== null ? `${avgRhr.toFixed(1)} bpm` : '—'}`,
+    `- **月均總睡眠 (TST)**：${avgSleepMin !== null ? `${(avgSleepMin / 60).toFixed(2)} h` : '—'} | **月均真實 NEAT**：${avgNeat !== null ? `${Math.round(avgNeat)} 步/日` : '—'}`,
+    `- **訓練統計**：${totalWorkouts} 次運動，累計主觀負荷 ${Math.round(totalSrpeAu)} AU`,
+    '',
+    '## 逐日紀錄明細',
+    '| 日期 | HRV (ms) | RHR | 睡眠 | 壓力 | 真實 NEAT | Hooper | 行為與備註 |',
+    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |',
+    ...rows,
+  ].join('\n');
+}
+
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+const DRIVE_TOKEN_KV_KEY = 'google:drive_access_token';
 
 export class GoogleDriveVault {
   private env: WorkerEnv;
+  private kv?: VaultKvStore;
   private cachedAccessToken: { token: string; expiresAt: number } | null = null;
   private memoryState: VaultState;
 
-  constructor(env: WorkerEnv) {
+  constructor(env: WorkerEnv, kv?: VaultKvStore) {
     this.env = env;
+    this.kv = kv;
     const demo = generateDemoDataset(65);
     this.memoryState = {
       ...demo,
@@ -57,9 +147,19 @@ export class GoogleDriveVault {
   }
 
   private async getDriveAccessToken(): Promise<string> {
-    if (this.cachedAccessToken && Date.now() < this.cachedAccessToken.expiresAt - 60_000) {
+    const now = Date.now();
+    if (this.cachedAccessToken && now < this.cachedAccessToken.expiresAt - 60_000) {
       return this.cachedAccessToken.token;
     }
+
+    if (this.kv) {
+      const kvCached = await this.kv.getJson<{ token: string; expiresAt: number }>(DRIVE_TOKEN_KV_KEY);
+      if (kvCached && kvCached.token && now < kvCached.expiresAt - 60_000) {
+        this.cachedAccessToken = kvCached;
+        return kvCached.token;
+      }
+    }
+
     const res = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -72,10 +172,14 @@ export class GoogleDriveVault {
     });
     if (!res.ok) throw new Error(`Google OAuth token refresh failed (${res.status})`);
     const data = (await res.json()) as { access_token: string; expires_in: number };
+    const ttlSec = Math.max(300, Math.min(3000, (data.expires_in || 3600) - 300));
     this.cachedAccessToken = {
       token: data.access_token,
-      expiresAt: Date.now() + (data.expires_in - 60) * 1000,
+      expiresAt: now + ttlSec * 1000,
     };
+    if (this.kv) {
+      await this.kv.putJson(DRIVE_TOKEN_KV_KEY, this.cachedAccessToken, ttlSec);
+    }
     return data.access_token;
   }
 
@@ -186,23 +290,32 @@ export class GoogleDriveVault {
   }
 
   /**
-   * Persists structured vault_state.json + LLM-friendly Markdown & CSV library to Google Drive.
+   * Persists structured vault_state.json, per-day daily/YYYY/YYYY-MM-DD.json archives,
+   * and LLM-friendly Markdown (latest_briefing.md, monthly_YYYY-MM.md) & CSV library to Google Drive.
    */
-  async persistState(): Promise<void> {
+  async persistState(dirtyDates?: string[]): Promise<void> {
     if (!this.isDriveConfigured()) return;
     const rootName = this.env.DRIVE_ROOT_FOLDER_NAME || 'GarminHealthVault';
     const rootId = await this.ensureFolder(rootName);
-    const [analyticsId, llmId, reviewsId] = await Promise.all([
+    const [analyticsId, llmId, reviewsId, dailyRootId] = await Promise.all([
       this.ensureFolder('analytics', rootId),
       this.ensureFolder('llm_library', rootId),
       this.ensureFolder('reviews', rootId),
+      this.ensureFolder('daily', rootId),
     ]);
 
     const latestBriefingMd = this.renderLatestBriefingMarkdown();
     const reviewsMd = this.renderReviewsMarkdown();
     const weeklyCsv = this.renderWeeklyCsv();
 
-    await Promise.all([
+    // Determine target dates for per-day JSON + affected monthly Markdown files
+    const latestDate = this.memoryState.records[this.memoryState.records.length - 1]?.date;
+    const uniqueDirty = [...new Set(dirtyDates && dirtyDates.length > 0 ? dirtyDates : latestDate ? [latestDate] : [])].sort();
+    // Cap per-day individual file writes per Worker invocation to stay well inside subrequest budgets
+    const dailyDatesToWrite = uniqueDirty.slice(-7);
+    const affectedMonths = [...new Set(uniqueDirty.map((d) => d.slice(0, 7)))];
+
+    const writes: Promise<void>[] = [
       this.upsertTextFile(
         analyticsId,
         'vault_state.json',
@@ -218,7 +331,30 @@ export class GoogleDriveVault {
         'application/json'
       ),
       this.upsertTextFile(reviewsId, 'ai_consult_log.md', reviewsMd, 'text/markdown'),
-    ]);
+    ];
+
+    for (const ym of affectedMonths) {
+      const monthlyMd = renderMonthlyMarkdown(this.memoryState.records, ym);
+      writes.push(this.upsertTextFile(llmId, `monthly_${ym}.md`, monthlyMd, 'text/markdown'));
+    }
+
+    // Write daily/YYYY/YYYY-MM-DD.json per affected date
+    const yearFolders = new Map<string, string>();
+    for (const d of dailyDatesToWrite) {
+      const rec = this.memoryState.records.find((r) => r.date === d);
+      if (!rec) continue;
+      const year = d.slice(0, 4);
+      let yearFolderId = yearFolders.get(year);
+      if (!yearFolderId) {
+        yearFolderId = await this.ensureFolder(year, dailyRootId);
+        yearFolders.set(year, yearFolderId);
+      }
+      writes.push(
+        this.upsertTextFile(yearFolderId, `${d}.json`, JSON.stringify(rec, null, 2), 'application/json')
+      );
+    }
+
+    await Promise.all(writes);
   }
 
   private renderLatestBriefingMarkdown(): string {
@@ -240,8 +376,7 @@ export class GoogleDriveVault {
     const latestHrv = hrvSeries[hrvSeries.length - 1]!;
     const latestRec = s.records[s.records.length - 1]!;
 
-    const recentRows = s.records.slice(-14).map((r, idx) => {
-      const h = hrvSeries[hrvSeries.length - Math.min(14, s.records.length) + idx]!;
+    const recentRows = s.records.slice(-14).map((r) => {
       return `| ${r.date} | ${r.garmin.hrvNightMs ?? '—'} | ${r.garmin.restingHr ?? '—'} | ${r.garmin.sleep.totalMinutes ?? '—'}m | ${r.garmin.steps.neatSteps} | ${r.hooper?.total ?? '—'} |`;
     });
 
@@ -312,20 +447,38 @@ export class GoogleDriveVault {
       }
     }
     this.memoryState.records = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
-    await this.persistState();
+    await this.persistState(metrics.map((m) => m.date));
     return metrics.length;
   }
 
-  /** Controlled Write 1: Field-level merge Hooper check-in + explicit T-1/T behaviors */
+  /** Controlled Write 1: Field-level merge Hooper check-in + explicit T-1/T behaviors with optimistic concurrency check */
   async writeDailyCheckin(params: {
     morningDate: string;
     hooper?: Partial<Pick<HooperCheckin, 'sleep' | 'stress' | 'fatigue' | 'doms' | 'note'>>;
     behaviors?: Array<{ behaviorDate: string; tag: string; dose?: string; note?: string }>;
     writtenBy: AgentSource;
+    expectedVersion?: number;
+    forceOverwrite?: boolean;
   }): Promise<{ record: DailyVaultRecord; audit: AuditEntry }> {
     await this.loadState();
     const rec = this.memoryState.records.find((r) => r.date === params.morningDate);
     if (!rec) throw new Error(`Record for morningDate ${params.morningDate} not found`);
+
+    // Optimistic concurrency guard: prevent silent overwrites when an AI Agent modified the same day
+    if (
+      params.hooper &&
+      params.expectedVersion !== undefined &&
+      !params.forceOverwrite &&
+      rec.hooper &&
+      rec.hooper.version !== params.expectedVersion
+    ) {
+      throw new VersionConflictError({
+        morningDate: params.morningDate,
+        expectedVersion: params.expectedVersion,
+        remoteHooper: structuredClone(rec.hooper),
+        remoteBehaviors: structuredClone(rec.behaviors),
+      });
+    }
 
     const prevSnapshot = structuredClone({ hooper: rec.hooper, behaviors: rec.behaviors });
     const now = new Date().toISOString();
@@ -382,11 +535,11 @@ export class GoogleDriveVault {
       writtenBy: params.writtenBy,
       tool: 'log_daily_checkin',
       targetPath: `daily/${params.morningDate.slice(0, 4)}/${params.morningDate}.json`,
-      diffSummary: `更新 ${params.morningDate} Hooper=${rec.hooper?.total ?? '—'}/28，標籤數=${rec.behaviors.length}`,
+      diffSummary: `更新 ${params.morningDate} Hooper=${rec.hooper?.total ?? '—'}/28 (v${rec.hooper?.version ?? 0})，標籤數=${rec.behaviors.length}`,
       previousSnapshot: { date: params.morningDate, ...prevSnapshot },
     });
 
-    await this.persistState();
+    await this.persistState([params.morningDate]);
     return { record: rec, audit };
   }
 
@@ -409,7 +562,7 @@ export class GoogleDriveVault {
       diffSummary: `記錄活動 ${ctx.activityId} sRPE=${ctx.srpe}/10 (${ctx.srpe * ctx.durationMinutes} AU)`,
       previousSnapshot: { date: ctx.date, workoutContexts: prev },
     });
-    await this.persistState();
+    await this.persistState([ctx.date]);
     return audit;
   }
 
@@ -424,11 +577,13 @@ export class GoogleDriveVault {
       updatedAt: new Date().toISOString(),
     };
     this.memoryState.healthEvents.push(full);
+    const touchedDates: string[] = [];
     if (full.baselineExcluded) {
       for (const r of this.memoryState.records) {
         if (r.date >= full.startDate && r.date <= full.endDate) {
           r.garmin.dataQuality.baselineExcluded = true;
           r.garmin.dataQuality.exclusionReason = `${full.eventType}: ${full.note ?? '事件排除'}`;
+          touchedDates.push(r.date);
         }
       }
     }
@@ -438,7 +593,7 @@ export class GoogleDriveVault {
       targetPath: 'analytics/health_events.json',
       diffSummary: `標記健康事件 ${full.eventType} (${full.startDate}~${full.endDate}, 基線排除=${full.baselineExcluded})`,
     });
-    await this.persistState();
+    await this.persistState(touchedDates);
     return { event: full, audit };
   }
 
@@ -454,7 +609,7 @@ export class GoogleDriveVault {
       targetPath: `daily/${pulse.date.slice(0, 4)}/${pulse.date}.json`,
       diffSummary: `更新體態與營養脈動（腰圍=${pulse.waistCm ?? '—'}cm, 蛋白達標=${pulse.proteinHit ?? '—'}）`,
     });
-    await this.persistState();
+    await this.persistState([pulse.date]);
     return audit;
   }
 
@@ -472,7 +627,7 @@ export class GoogleDriveVault {
       targetPath: `daily/${date.slice(0, 4)}/${date}.json`,
       diffSummary: `標記 ${date} 為未戴錶夜（已排除 60d SWC 基線）`,
     });
-    await this.persistState();
+    await this.persistState([date]);
     return audit;
   }
 
@@ -491,7 +646,7 @@ export class GoogleDriveVault {
       targetPath: 'reviews/ai_consult_log.json',
       diffSummary: `新增顧問結論：${full.title}（約束 ${full.activeConstraints.length} 條）`,
     });
-    await this.persistState();
+    await this.persistState([review.date]);
     return full;
   }
 
@@ -588,6 +743,7 @@ export class GoogleDriveVault {
     const entry = this.memoryState.auditLogs.find((a) => a.id === auditId);
     if (!entry) throw new Error(`Audit entry ${auditId} not found`);
 
+    let touchedDate: string | undefined;
     if (!entry.undone && entry.previousSnapshot && typeof entry.previousSnapshot === 'object') {
       const snap = entry.previousSnapshot as {
         date?: string;
@@ -595,6 +751,7 @@ export class GoogleDriveVault {
         behaviors?: BehaviorEvent[];
         workoutContexts?: WorkoutContext[];
       };
+      touchedDate = snap.date;
       const rec = snap.date ? this.memoryState.records.find((r) => r.date === snap.date) : undefined;
       if (rec) {
         if ('hooper' in snap) rec.hooper = snap.hooper;
@@ -605,7 +762,7 @@ export class GoogleDriveVault {
       }
     }
     entry.undone = true;
-    await this.persistState();
+    await this.persistState(touchedDate ? [touchedDate] : undefined);
     return entry;
   }
 

@@ -3,9 +3,11 @@ import type { HealthEvent, PhysiologyProfile } from '@venu4/shared';
 import {
   clearServerConfig,
   getServerConfig,
+  runGarminDiagnose,
   saveServerConfig,
   testServerConnection,
   type DashboardBundle,
+  type GarminDiagnoseReport,
   type ServerHealthStatus,
 } from '../api';
 
@@ -55,6 +57,8 @@ export function LogbookView({
   const [serverToken, setServerToken] = useState(initCfg.accessToken);
   const [connStatus, setConnStatus] = useState<ServerHealthStatus | null>(null);
   const [testingConn, setTestingConn] = useState(false);
+  const [diagReport, setDiagReport] = useState<GarminDiagnoseReport | null>(null);
+  const [diagnosing, setDiagnosing] = useState(false);
 
   // Health Event Marker Form
   const [heType, setHeType] = useState<HealthEvent['eventType']>('illness');
@@ -131,6 +135,13 @@ export function LogbookView({
     setTestingConn(false);
   };
 
+  const handleDiagnoseGarmin = async () => {
+    setDiagnosing(true);
+    const report = await runGarminDiagnose({ baseUrl: serverUrl, accessToken: serverToken });
+    setDiagReport(report);
+    setDiagnosing(false);
+  };
+
   const handleSaveServer = () => {
     saveServerConfig({ baseUrl: serverUrl, accessToken: serverToken });
     onServerReconnected();
@@ -141,6 +152,7 @@ export function LogbookView({
     setServerUrl('');
     setServerToken('');
     setConnStatus(null);
+    setDiagReport(null);
     onServerReconnected();
   };
 
@@ -333,11 +345,19 @@ export function LogbookView({
             <div
               className={`p-2.5 rounded-lg border ${
                 connStatus.ok ? 'border-[var(--success)] text-[var(--success)]' : 'border-[var(--error)] text-[var(--error)]'
-              } bg-[var(--bg)]`}
+              } bg-[var(--bg)] space-y-1`}
             >
-              {connStatus.ok
-                ? `✓ 連線成功 · Garmin Key: ${connStatus.garminConfigured ? '已設定' : '未設定'} · Google Drive: ${connStatus.driveConfigured ? '已設定' : '未設定'}`
-                : `✕ 連線失敗：${connStatus.error}`}
+              <div>
+                {connStatus.ok
+                  ? `✓ 連線成功 · Garmin: ${connStatus.garminConfigured ? '已設定' : '未設定'} · Drive: ${connStatus.driveConfigured ? '已設定' : '未設定'}`
+                  : `✕ 連線失敗：${connStatus.error}`}
+              </div>
+              {connStatus.ok && (
+                <div className="text-[var(--muted)]">
+                  KV 快取：{connStatus.kvConfigured ? '已綁定持久儲存' : '記憶體暫存'} · OAuth 2.0 DCR：
+                  {connStatus.oauthEnabled ? '已啟用' : '開發模式'}
+                </div>
+              )}
             </div>
           )}
           <div className="flex flex-wrap gap-2">
@@ -348,6 +368,14 @@ export function LogbookView({
               className="px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] font-medium cursor-pointer"
             >
               {testingConn ? '測試中...' : '測試連線'}
+            </button>
+            <button
+              type="button"
+              disabled={diagnosing}
+              onClick={handleDiagnoseGarmin}
+              className="px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] font-medium cursor-pointer"
+            >
+              {diagnosing ? '診斷中...' : '診斷 Garmin API'}
             </button>
             <button
               type="button"
@@ -364,6 +392,40 @@ export function LogbookView({
               重設示範模式
             </button>
           </div>
+          {diagReport && (
+            <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <strong>Garmin Personal API 實機診斷（{diagReport.checkedDate}）</strong>
+                <span className={diagReport.tokenExchanged ? 'text-[var(--success)]' : 'text-[var(--error)]'}>
+                  {diagReport.tokenExchanged
+                    ? `Token ✓ (${diagReport.tokenSource})`
+                    : `Token ✕ ${diagReport.tokenError ?? ''}`}
+                </span>
+              </div>
+              {diagReport.endpoints.length > 0 && (
+                <div className="space-y-1">
+                  {diagReport.endpoints.map((ep) => (
+                    <div
+                      key={ep.name}
+                      className="flex flex-wrap items-center justify-between gap-1 border-t border-[var(--border)] pt-1"
+                    >
+                      <span className="font-medium">
+                        <span className={ep.ok ? 'text-[var(--success)]' : 'text-[var(--error)]'}>
+                          {ep.ok ? '✓' : '✕'}
+                        </span>{' '}
+                        {ep.name}
+                      </span>
+                      <span className="text-[var(--muted)] font-mono">
+                        {ep.ok
+                          ? `HTTP ${ep.status} · ${ep.hasData ? ep.sampleKeys.slice(0, 3).join(', ') || '有資料' : '空資料'}`
+                          : ep.error || `HTTP ${ep.status}`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Health Event Marker (Baseline Protection) */}

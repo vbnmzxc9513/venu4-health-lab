@@ -2,9 +2,11 @@ import {
   type AgentSource,
   type AiConsultReview,
   type AuditEntry,
+  type BehaviorEvent,
   type DailyVaultRecord,
   type ExpertProtocolId,
   type HealthEvent,
+  type HooperCheckin,
   type HrvDayAnalysis,
   type Nof1Experiment,
   type PhysiologyProfile,
@@ -54,9 +56,46 @@ export interface ServerHealthStatus {
   service?: string;
   garminConfigured?: boolean;
   driveConfigured?: boolean;
+  kvConfigured?: boolean;
+  oauthEnabled?: boolean;
   mcpEndpoint?: string;
+  oauthMetadata?: string;
   error?: string;
 }
+
+export interface GarminEndpointDiagnostic {
+  name: string;
+  path: string;
+  status: number | null;
+  ok: boolean;
+  hasData: boolean;
+  sampleKeys: string[];
+  error?: string;
+}
+
+export interface GarminDiagnoseReport {
+  ok: boolean;
+  checkedDate: string;
+  tokenExchanged: boolean;
+  tokenSource: 'memory_cache' | 'kv_cache' | 'fresh_exchange' | 'failed';
+  tokenError?: string;
+  endpoints: GarminEndpointDiagnostic[];
+}
+
+export interface CheckinConflictPayload {
+  conflict: true;
+  error: string;
+  morningDate: string;
+  expectedVersion: number;
+  remoteVersion: number;
+  remoteHooper: HooperCheckin;
+  remoteBehaviors: BehaviorEvent[];
+}
+
+export type CheckinResult =
+  | { status: 'ok' }
+  | { status: 'local_only' }
+  | { status: 'conflict'; payload: CheckinConflictPayload };
 
 const LS_BASE_URL = 'venu4_api_base_url';
 const LS_ACCESS_TOKEN = 'venu4_api_access_token';
@@ -114,6 +153,47 @@ export async function testServerConnection(cfg: ServerConfig): Promise<ServerHea
     return { ...data, ok: Boolean(data.ok) };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : '無法連線至伺服器' };
+  }
+}
+
+export async function runGarminDiagnose(cfgOverride?: ServerConfig): Promise<GarminDiagnoseReport> {
+  const cfg = cfgOverride ?? getServerConfig();
+  const cleanUrl = cfg.baseUrl.trim().replace(/\/$/, '');
+  const fallbackDate = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  if (!cleanUrl) {
+    return {
+      ok: false,
+      checkedDate: fallbackDate,
+      tokenExchanged: false,
+      tokenSource: 'failed',
+      tokenError: '請先填入 Cloudflare Worker 網址再執行 Garmin 診斷',
+      endpoints: [],
+    };
+  }
+  try {
+    const res = await fetch(`${cleanUrl}/api/garmin-diagnose`, {
+      headers: authHeaders(cfg.accessToken),
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        checkedDate: fallbackDate,
+        tokenExchanged: false,
+        tokenSource: 'failed',
+        tokenError: `伺服器回應 HTTP ${res.status}（請檢查 API Access Token）`,
+        endpoints: [],
+      };
+    }
+    return (await res.json()) as GarminDiagnoseReport;
+  } catch (err) {
+    return {
+      ok: false,
+      checkedDate: fallbackDate,
+      tokenExchanged: false,
+      tokenSource: 'failed',
+      tokenError: err instanceof Error ? err.message : '無法連線至 Worker',
+      endpoints: [],
+    };
   }
 }
 
@@ -186,6 +266,33 @@ export async function postRemoteIfConfigured(
     // Graceful local fallback
   }
   return null;
+}
+
+export async function postCheckinWithConflictHandling(body: {
+  morningDate: string;
+  hooper?: { sleep?: number; stress?: number; fatigue?: number; doms?: number; note?: string };
+  behaviors?: Array<{ behaviorDate: string; tag: string; dose?: string; note?: string }>;
+  writtenBy: AgentSource;
+  expectedVersion?: number;
+  forceOverwrite?: boolean;
+}): Promise<CheckinResult> {
+  const { baseUrl } = getServerConfig();
+  if (!baseUrl) return { status: 'local_only' };
+  try {
+    const res = await fetch(`${baseUrl}/api/checkin`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(body),
+    });
+    if (res.status === 409) {
+      const payload = (await res.json()) as CheckinConflictPayload;
+      return { status: 'conflict', payload };
+    }
+    if (res.ok) return { status: 'ok' };
+  } catch {
+    // Fallback to local state when offline
+  }
+  return { status: 'local_only' };
 }
 
 export function getMcpEndpointUrl(): string {

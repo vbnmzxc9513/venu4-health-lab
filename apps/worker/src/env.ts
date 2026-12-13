@@ -8,4 +8,6 @@ export interface WorkerEnv {
   ALLOWED_USER_EMAIL?: string;
   API_ACCESS_TOKEN?: string;
   CORS_ORIGIN?: string;
+  /** Optional Cloudflare KV namespace for token caching & OAuth 2.0 DCR state */
+  VAULT_KV?: KVNamespace;
 }

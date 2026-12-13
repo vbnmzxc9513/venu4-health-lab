@@ -12,6 +12,12 @@ GARMIN_BASE_URL = "https://personal.connectapi.garmin.com"
 DRIVE_ROOT_FOLDER_NAME = "GarminHealthVault"
 CORS_ORIGIN = "*"
 
+# Recommended: create KV namespace (`npx wrangler kv namespace create VAULT_KV`)
+# and uncomment below with your namespace ID for token caching & OAuth 2.0 DCR persistence:
+# [[kv_namespaces]]
+# binding = "VAULT_KV"
+# id = "<your-kv-namespace-id>"
+
 # Configure secrets via `wrangler secret put`:
 # - GARMIN_PERSONAL_API_KEY
 # - GOOGLE_CLIENT_ID
