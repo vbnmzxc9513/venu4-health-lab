@@ -6,9 +6,7 @@ interface Props {
 }
 
 /**
- * Corrected HRV (ln rMSSD) x RHR 4-Quadrant Chart:
- * X: RHR Z-score (left = lower RHR, right = higher RHR)
- * Y: ln(rMSSD) Z-score (top = higher HRV, bottom = lower HRV)
+ * Corrected HRV (ln rMSSD) x RHR 4-Quadrant Chart.
  */
 export function QuadrantChart({ series, onOpenInfo }: Props) {
   const latest = series[series.length - 1];
@@ -16,10 +14,11 @@ export function QuadrantChart({ series, onOpenInfo }: Props) {
 
   if (latest.calibrationStage === 'day_1_6') {
     return (
-      <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 flex flex-col items-center justify-center text-center gap-2">
-        <h2 className="text-sm font-semibold">ln(rMSSD) × RHR 四象限（基線校準中）</h2>
-        <p className="text-xs text-[var(--muted)]">
-          已收集 {latest.validCount60d} / 14 晚有效配戴紀錄，滿 7 晚起啟動初步基線，滿 60 晚收斂完整 SWC 區間。
+      <div className="cartoon-card p-5 flex flex-col items-center justify-center text-center gap-2">
+        <div className="text-2xl">🧭</div>
+        <h3 className="text-sm font-black">自律神經四象限（校準中）</h3>
+        <p className="text-xs font-bold text-[var(--muted)]">
+          已收集 {latest.validCount60d} / 7 晚有效配戴紀錄
         </p>
       </div>
     );
@@ -41,57 +40,57 @@ export function QuadrantChart({ series, onOpenInfo }: Props) {
   const lastValid = recent5[recent5.length - 1];
 
   return (
-    <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 flex flex-col justify-between min-w-0">
-      <div className="flex items-center justify-between gap-2 mb-1">
-        <div>
-          <h2 className="text-sm font-semibold">ln(rMSSD) × RHR 四象限即時定位</h2>
-          <p className="text-xs text-[var(--muted)]">
-            60d SWC (±0.5σ 虛線框) ＋ 近 {recent5.length} 日移動軌跡
-          </p>
+    <div className="cartoon-card p-4 flex flex-col justify-between min-w-0">
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <div className="flex items-center gap-2">
+          <h3 className="text-sm font-black">HRV × RHR 四象限</h3>
+          <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)]">
+            近 {recent5.length} 日軌跡
+          </span>
         </div>
         <button
           type="button"
           onClick={() =>
             onOpenInfo(
-              '修正版 HRV × RHR 四象限生理學定義',
-              '• 左上內區（I 正適應）：ln(rMSSD)↑ 且 RHR↓，副交感恢復佳。\n' +
-                '• 極端左上角（III-A 副交感亢進 / NFOR）：HRV > +1.5σ 且 RHR < -1.0σ，若同時伴隨高 Hooper 疲勞或高 ATL，屬非功能性過度訓練警訊。\n' +
-                '• 極端左下角（III-B 真正副交感飽和）：耐力訓練者極低心率（≤50 bpm）時竇房結受體飽和致 rMSSD 鈍化。\n' +
-                '• 右下區（II 急性交感負荷）：HRV↓ 且 RHR↑，疲勞、高壓或感染前兆。\n' +
-                '• 右上區（偽影／共活化）：HRV↑ 且 RHR↑，優先檢查錶帶鬆動或光學量測誤差。'
+              '修正版 HRV × RHR 四象限',
+              '• 左上（I 正適應）：HRV↑ 且 RHR↓，副交感恢復佳。\n' +
+                '• 極端左上（III-A NFOR）：HRV > +1.5σ 且 RHR < -1.0σ，若伴隨高疲勞屬過度訓練警訊。\n' +
+                '• 極端左下（III-B 飽和）：極低心率（≤50 bpm）受體飽和致 rMSSD 鈍化。\n' +
+                '• 右下（II 交感負荷）：HRV↓ 且 RHR↑，疲勞、高壓或感染前兆。\n' +
+                '• 右上（偽影／共活化）：HRV↑ 且 RHR↑，檢查錶帶鬆緊。'
             )
           }
-          className="w-8 h-8 rounded-full border border-[var(--border)] text-xs text-[var(--muted)] hover:text-[var(--fg)] cursor-pointer shrink-0"
+          className="btn-3d btn-3d-ghost w-7 h-7 rounded-full text-xs shrink-0"
           aria-label="四象限說明"
         >
           ?
         </button>
       </div>
 
-      <svg viewBox="0 0 360 240" className="w-full h-auto" role="img" aria-label="HRV vs RHR 4-Quadrant">
-        <rect x="38" y="16" width="142" height="92" fill="var(--success)" opacity="0.08" rx="4" />
+      <svg viewBox="0 0 360 232" className="w-full h-auto" role="img" aria-label="HRV vs RHR 4-Quadrant">
+        <rect x="38" y="14" width="142" height="94" fill="var(--success)" opacity="0.12" rx="8" />
         <rect
           x="38"
-          y="16"
+          y="14"
           width="66"
           height="36"
           fill="var(--warning)"
-          opacity="0.16"
+          opacity="0.18"
           stroke="var(--warning)"
           strokeDasharray="3 2"
-          rx="4"
+          rx="6"
         />
-        <rect x="180" y="108" width="154" height="92" fill="var(--error)" opacity="0.08" rx="4" />
+        <rect x="180" y="108" width="154" height="92" fill="var(--error)" opacity="0.11" rx="8" />
         <rect
           x="38"
           y="164"
           width="76"
           height="36"
           fill="var(--primary)"
-          opacity="0.12"
+          opacity="0.14"
           stroke="var(--primary)"
           strokeDasharray="3 2"
-          rx="4"
+          rx="6"
         />
         <rect
           x="148"
@@ -99,38 +98,55 @@ export function QuadrantChart({ series, onOpenInfo }: Props) {
           width="64"
           height="40"
           fill="var(--primary)"
-          opacity="0.10"
+          opacity="0.12"
           stroke="var(--primary)"
           strokeDasharray="4 3"
-          rx="4"
+          rx="6"
         />
 
-        <line x1="116" y1="16" x2="116" y2="200" stroke="var(--border)" strokeDasharray="2 3" opacity="0.6" />
-        <line x1="244" y1="16" x2="244" y2="200" stroke="var(--border)" strokeDasharray="2 3" opacity="0.6" />
-        <line x1="38" y1="69" x2="334" y2="69" stroke="var(--border)" strokeDasharray="2 3" opacity="0.6" />
-        <line x1="38" y1="147" x2="334" y2="147" stroke="var(--border)" strokeDasharray="2 3" opacity="0.6" />
+        <line x1="38" y1="108" x2="334" y2="108" stroke="var(--border)" strokeWidth="1.5" />
+        <line x1="180" y1="14" x2="180" y2="200" stroke="var(--border)" strokeWidth="1.5" />
 
-        <line x1="38" y1="108" x2="334" y2="108" stroke="var(--border)" strokeWidth="1.2" />
-        <line x1="180" y1="16" x2="180" y2="200" stroke="var(--border)" strokeWidth="1.2" />
-
-        <text x="43" y="33" fontSize="12" fill="var(--warning)" fontWeight="600">III-A NFOR</text>
-        <text x="114" y="33" fontSize="12" fill="var(--success)" fontWeight="600">I 正適應</text>
-        <text x="196" y="33" fontSize="12" fill="var(--muted)">偽影 / 共活化</text>
-        <text x="43" y="186" fontSize="12" fill="var(--primary)" fontWeight="600">III-B 飽和</text>
-        <text x="218" y="192" fontSize="12" fill="var(--error)" fontWeight="600">II 交感負荷</text>
-
-        <text x="116" y="214" textAnchor="middle" fontSize="12" fill="var(--muted)">-1σ</text>
-        <text x="180" y="214" textAnchor="middle" fontSize="12" fill="var(--muted)">RHR 0</text>
-        <text x="244" y="214" textAnchor="middle" fontSize="12" fill="var(--muted)">+1σ</text>
-        <text x="180" y="232" textAnchor="middle" fontSize="12" fill="var(--muted)">
-          靜息心率 RHR 偏移（低 ← 60d 基線 → 高）
+        <text x="44" y="31" fontSize="11" fill="var(--warning)" fontWeight="800">
+          III-A NFOR
         </text>
-        <text x="16" y="108" textAnchor="middle" fontSize="12" fill="var(--muted)" transform="rotate(-90 16 108)">
+        <text x="114" y="31" fontSize="11" fill="var(--success)" fontWeight="800">
+          I 正適應
+        </text>
+        <text x="200" y="31" fontSize="11" fill="var(--muted)" fontWeight="700">
+          偽影
+        </text>
+        <text x="44" y="186" fontSize="11" fill="var(--primary)" fontWeight="800">
+          III-B 飽和
+        </text>
+        <text x="220" y="191" fontSize="11" fill="var(--error)" fontWeight="800">
+          II 交感負荷
+        </text>
+
+        <text x="180" y="220" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--muted)">
+          RHR（低 ← 基線 → 高）
+        </text>
+        <text
+          x="18"
+          y="108"
+          textAnchor="middle"
+          fontSize="11"
+          fontWeight="700"
+          fill="var(--muted)"
+          transform="rotate(-90 18 108)"
+        >
           ln(rMSSD)
         </text>
 
         {recent5.length >= 2 && (
-          <polyline points={polylinePts} fill="none" stroke="var(--primary)" strokeWidth="2" />
+          <polyline
+            points={polylinePts}
+            fill="none"
+            stroke="var(--primary)"
+            strokeWidth="2.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
         )}
         {recent5.map((d, idx) => {
           const isLast = idx === recent5.length - 1;
@@ -139,8 +155,15 @@ export function QuadrantChart({ series, onOpenInfo }: Props) {
           if (isLast && !isMissingToday) {
             return (
               <g key={d.date}>
-                <circle cx={cx} cy={cy} r="7" fill="var(--warning)" stroke="var(--card)" strokeWidth="2" />
-                <text x={cx + 9} y={cy + 4} fontSize="12" fill="var(--fg)" fontWeight="700">
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r="8"
+                  fill="var(--fox)"
+                  stroke="var(--ink)"
+                  strokeWidth="2.2"
+                />
+                <text x={cx + 11} y={cy + 4} fontSize="12" fill="var(--fg)" fontWeight="900">
                   今日
                 </text>
               </g>
@@ -151,11 +174,11 @@ export function QuadrantChart({ series, onOpenInfo }: Props) {
               key={d.date}
               cx={cx}
               cy={cy}
-              r={isLast ? 5.5 : 3.5}
+              r={isLast ? 5.5 : 3.8}
               fill={isLast && isMissingToday ? 'none' : 'var(--primary)'}
               stroke={isLast && isMissingToday ? 'var(--muted)' : 'none'}
               strokeDasharray={isLast && isMissingToday ? '3 2' : undefined}
-              opacity={0.35 + (idx / Math.max(1, recent5.length)) * 0.55}
+              opacity={0.4 + (idx / Math.max(1, recent5.length)) * 0.55}
             />
           );
         })}
@@ -163,10 +186,11 @@ export function QuadrantChart({ series, onOpenInfo }: Props) {
           <text
             x={mapX(lastValid.rhrZScore!) + 8}
             y={mapY(lastValid.hrvZScore!) + 4}
-            fontSize="12"
+            fontSize="11"
+            fontWeight="700"
             fill="var(--muted)"
           >
-            缺今日（停前次）
+            停前次
           </text>
         )}
       </svg>

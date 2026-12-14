@@ -1,56 +1,208 @@
 @import "tailwindcss";
 
 :root {
-  --bg: #f8fafc;
+  --bg: #f4f7fc;
   --card: #ffffff;
-  --border: #e2e8f0;
-  --fg: #0f172a;
-  --muted: #475569;
-  --primary: #2563eb;
+  --ink: #1e293b;
+  --fg: #1e293b;
+  --muted: #64748b;
+  --border: #d8e2ef;
+  --border-lip: #c3d1e4;
+  --primary: #1cb0f6;
+  --primary-lip: #1489c4;
   --primary-fg: #ffffff;
-  --secondary: #eff6ff;
-  --secondary-fg: #1d4ed8;
-  --success: #15803d;
-  --warning: #b45309;
-  --error: #dc2626;
-  --chart-1: #2563eb;
-  --chart-2: #dc2626;
-  --chart-3: #0d9488;
-  --chart-4: #0284c7;
-  --chart-5: #d97706;
-  --chart-6: #4f46e5;
+  --secondary: #e8f6ff;
+  --secondary-fg: #0369a1;
+  --success: #58cc02;
+  --success-lip: #46a302;
+  --success-soft: #eefce3;
+  --warning: #ff9600;
+  --warning-lip: #cc7700;
+  --warning-soft: #fff5e0;
+  --error: #ff4b4b;
+  --error-lip: #d62f2f;
+  --error-soft: #ffebeb;
+  --fox: #ff7a2f;
+  --fox-lip: #d95a13;
+  --chart-1: #1cb0f6;
+  --chart-2: #ff4b4b;
+  --chart-3: #58cc02;
+  --chart-4: #0ea5e9;
+  --chart-5: #ff9600;
+  --chart-6: #7c5cff;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0b1220;
-    --card: #111a2e;
-    --border: #1e293b;
+    --bg: #111827;
+    --card: #1b2538;
+    --ink: #f1f5f9;
     --fg: #f1f5f9;
     --muted: #94a3b8;
-    --primary: #3b82f6;
-    --primary-fg: #ffffff;
-    --secondary: #1e293b;
-    --secondary-fg: #93c5fd;
-    --success: #22c55e;
-    --warning: #f59e0b;
-    --error: #f87171;
-    --chart-1: #60a5fa;
-    --chart-2: #f87171;
-    --chart-3: #2dd4bf;
-    --chart-4: #38bdf8;
-    --chart-5: #fbbf24;
-    --chart-6: #818cf8;
+    --border: #2c3b55;
+    --border-lip: #0c1322;
+    --primary: #38bdf8;
+    --primary-lip: #0284c7;
+    --primary-fg: #082f49;
+    --secondary: #1e324b;
+    --secondary-fg: #7dd3fc;
+    --success: #6ee018;
+    --success-lip: #3f8f06;
+    --success-soft: #1a2e16;
+    --warning: #ffad33;
+    --warning-lip: #b45309;
+    --warning-soft: #2e2412;
+    --error: #ff6b6b;
+    --error-lip: #b91c1c;
+    --error-soft: #31191d;
+    --fox: #ff8c42;
+    --fox-lip: #c2410c;
+    --chart-1: #38bdf8;
+    --chart-2: #ff6b6b;
+    --chart-3: #6ee018;
+    --chart-4: #22d3ee;
+    --chart-5: #ffad33;
+    --chart-6: #a78bfa;
   }
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
 }
 
 body {
   background: var(--bg);
   color: var(--fg);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif;
+  font-family: "Nunito", "Noto Sans TC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   margin: 0;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Crisp Vector Cartoon Cards */
+.cartoon-card {
+  background: var(--card);
+  border: 2px solid var(--border);
+  border-bottom-width: 4px;
+  border-bottom-color: var(--border-lip);
+  border-radius: 20px;
+}
+
+.cartoon-hero {
+  background: var(--card);
+  border: 2.5px solid var(--ink);
+  border-bottom-width: 6px;
+  border-radius: 24px;
+}
+
+/* Tactile 3D Pressable Buttons */
+.btn-3d {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  font-weight: 800;
+  border-radius: 16px;
+  border-width: 2px;
+  border-bottom-width: 4px;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 80ms ease, border-bottom-width 80ms ease, filter 120ms ease;
+}
+
+.btn-3d:hover:not(:disabled) {
+  filter: brightness(1.03);
+}
+
+.btn-3d:active:not(:disabled) {
+  transform: translateY(2px);
+  border-bottom-width: 2px;
+}
+
+.btn-3d:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-3d-primary {
+  background: var(--primary);
+  color: var(--primary-fg);
+  border-color: var(--primary-lip);
+}
+
+.btn-3d-green {
+  background: var(--success);
+  color: #ffffff;
+  border-color: var(--success-lip);
+}
+
+.btn-3d-orange {
+  background: var(--fox);
+  color: #ffffff;
+  border-color: var(--fox-lip);
+}
+
+.btn-3d-ghost {
+  background: var(--card);
+  color: var(--fg);
+  border-color: var(--border);
+  border-bottom-color: var(--border-lip);
+}
+
+.btn-3d-soft {
+  background: var(--secondary);
+  color: var(--secondary-fg);
+  border-color: color-mix(in srgb, var(--primary) 35%, var(--border));
+}
+
+/* Game-style Energy Bar */
+.energy-track {
+  position: relative;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 2px solid var(--ink);
+  overflow: hidden;
+}
+
+.energy-fill {
+  height: 100%;
+  border-radius: 999px;
+  position: relative;
+  transition: width 450ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.energy-fill::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 8px;
+  right: 8px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.42);
+}
+
+/* Fox mascot gentle alive animation */
+@keyframes fox-float {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+.fox-float {
+  animation: fox-float 3.2s ease-in-out infinite;
+}
+
+/* Safe area bottom padding for Android / iOS PWA */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }
