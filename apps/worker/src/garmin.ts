@@ -23,6 +23,21 @@ export interface GarminDiagnoseReport {
   tokenSource: 'memory_cache' | 'kv_cache' | 'fresh_exchange' | 'failed';
   tokenError?: string;
   endpoints: GarminEndpointDiagnostic[];
+  /** Sanitized parsed field preview for quick real-device Venu 4 calibration (zero secrets) */
+  parsedPreview?: {
+    hrvNightMs: number | null;
+    restingHr: number | null;
+    sleepTotalMinutes: number | null;
+    midSleepMinFromMidnight: number | null;
+    bodyBatteryWake: number | null;
+    bodyBatteryCharged: number | null;
+    stressAvg: number | null;
+    stressNightAvg: number | null;
+    skinTempDeviationC: number | null;
+    totalSteps: number;
+    weightKg: number | null;
+    workoutsCount: number;
+  };
 }
 
 export interface SleepTimingResult {
@@ -366,12 +381,39 @@ export class GarminPersonalApiClient {
     );
 
     const anyOk = endpoints.some((e) => e.ok);
+    let parsedPreview: GarminDiagnoseReport['parsedPreview'];
+    if (anyOk) {
+      try {
+        const sample = await this.fetchRangeDetailed(checkedDate, checkedDate);
+        const day = sample.metrics[0];
+        if (day) {
+          parsedPreview = {
+            hrvNightMs: day.hrvNightMs,
+            restingHr: day.restingHr,
+            sleepTotalMinutes: day.sleep.totalMinutes,
+            midSleepMinFromMidnight: day.sleep.midSleepMinFromMidnight,
+            bodyBatteryWake: day.bodyBattery.wake,
+            bodyBatteryCharged: day.bodyBattery.charged,
+            stressAvg: day.stress.avg,
+            stressNightAvg: day.stress.nightAvg,
+            skinTempDeviationC: day.skinTempDeviationC ?? null,
+            totalSteps: day.steps.total,
+            weightKg: day.weightKg ?? null,
+            workoutsCount: day.workouts.length,
+          };
+        }
+      } catch {
+        // Keep endpoint diagnostics even if preview fails
+      }
+    }
+
     return {
       ok: anyOk,
       checkedDate,
       tokenExchanged: true,
       tokenSource,
       endpoints,
+      parsedPreview,
     };
   }
 
@@ -384,14 +426,19 @@ export class GarminPersonalApiClient {
     const pageSize = 50;
     for (let page = 0; page < 4; page++) {
       const startOffset = page * pageSize;
-      const batch = await this.getJsonCaptured<Array<Record<string, unknown>>>(
+      const batch = await this.getJsonCaptured<unknown>(
         `/activitylist-service/activities/search/activities?startDate=${startIso}&endDate=${endIso}&start=${startOffset}&limit=${pageSize}`,
         errors,
         `activities(p${page})`
       );
-      if (!batch || batch.length === 0) break;
-      all.push(...batch);
-      if (batch.length < pageSize) break;
+      const list = Array.isArray(batch)
+        ? (batch as Array<Record<string, unknown>>)
+        : batch && typeof batch === 'object' && Array.isArray((batch as { activityList?: unknown }).activityList)
+          ? ((batch as { activityList: Array<Record<string, unknown>> }).activityList)
+          : [];
+      if (list.length === 0) break;
+      all.push(...list);
+      if (list.length < pageSize) break;
     }
     return all;
   }
@@ -476,13 +523,14 @@ export class GarminPersonalApiClient {
     const out: DailyGarminMetrics[] = [];
 
     for (const chunk of dayChunks) {
-      const bbResp = await this.getJsonCaptured<Array<Record<string, unknown>>>(
+      const bbResp = await this.getJsonCaptured<unknown>(
         `/wellness-service/wellness/bodyBattery/reports/daily?startDate=${chunk.start}&endDate=${chunk.end}`,
         endpointErrors,
         `bodyBattery(${chunk.start})`
       );
+      const bbList = Array.isArray(bbResp) ? (bbResp as Array<Record<string, unknown>>) : [];
       const bbByDate = new Map<string, Record<string, unknown>>();
-      for (const item of bbResp ?? []) {
+      for (const item of bbList) {
         const key = String(item.date ?? item.calendarDate ?? '');
         if (key) bbByDate.set(key, item);
       }

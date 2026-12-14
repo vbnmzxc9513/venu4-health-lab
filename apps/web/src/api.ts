@@ -89,6 +89,20 @@ export interface GarminDiagnoseReport {
   tokenSource: 'memory_cache' | 'kv_cache' | 'fresh_exchange' | 'failed';
   tokenError?: string;
   endpoints: GarminEndpointDiagnostic[];
+  parsedPreview?: {
+    hrvNightMs: number | null;
+    restingHr: number | null;
+    sleepTotalMinutes: number | null;
+    midSleepMinFromMidnight: number | null;
+    bodyBatteryWake: number | null;
+    bodyBatteryCharged: number | null;
+    stressAvg: number | null;
+    stressNightAvg: number | null;
+    skinTempDeviationC: number | null;
+    totalSteps: number;
+    weightKg: number | null;
+    workoutsCount: number;
+  };
 }
 
 export interface IssuedOAuthTokenSummary {

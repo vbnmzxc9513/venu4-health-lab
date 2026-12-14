@@ -125,7 +125,23 @@ export class VaultService {
 
     state.records = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
     state.syncStatus.lastGarminSyncAt = new Date().toISOString();
-    state.syncStatus.lastGarminError = syncError;
+
+    // Schema-drift guard: warn if >= 3 consecutive recent days have steps > 1000 (watch worn) yet null HRV & sleep
+    const recent3 = state.records.slice(-3);
+    const suspectedDrift =
+      recent3.length === 3 &&
+      recent3.every(
+        (r) =>
+          !r.dayFlags?.unworn &&
+          r.garmin.steps.total > 1000 &&
+          r.garmin.hrvNightMs === null &&
+          r.garmin.sleep.totalMinutes === null
+      );
+    state.syncStatus.lastGarminError =
+      syncError ??
+      (suspectedDrift
+        ? '偵測到連續 3 天有步數但夜間 HRV/睡眠皆為空，建議在設定頁點擊「診斷 Garmin API」檢查欄位是否變更'
+        : undefined);
 
     // Group raw payloads by month for Drive raw/ archiving
     const rawByMonth = new Map<string, Record<string, unknown>>();

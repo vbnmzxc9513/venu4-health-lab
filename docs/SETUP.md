@@ -61,4 +61,5 @@ Worker 內建加固版 **OAuth 2.0 DCR + PKCE S256 + 90 天 Refresh Token 輪替
   base64 -w 0 release-keystore.jks
   ```
   於 GitHub Repo Secrets 加入：`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。
-- **Android Health Connect 多來源匯流**：後端已開放 `POST /api/ingest/health-connect`，會自動與 Garmin Venu 4 進行優先序合併（體重計/體脂/第三方運動無縫併入，同時保留 Garmin 夜間 HRV 與睡眠）。
+- **Android Health Connect 原生唯讀匯流（v0.5.0 已內建）**：APK 已直接內建 Google Jetpack `androidx.health.connect:connect-client:1.1.0` 原生外掛與 Android 14+ 隱私說明頁。安裝後在 App「月曆與設定」點擊 **「授權 Health Connect」→「同步 7 天」**，即可直接讀取手機端藍牙體重計、體脂、步數、睡眠與第三方運動並自動與 Garmin Venu 4 智慧合併。
+- **可選：GitHub Actions 自動部署 Cloudflare Worker**：於 GitHub Repo Secrets 加入 `CLOUDFLARE_API_TOKEN`（與 `CLOUDFLARE_ACCOUNT_ID`），推送 `main` 更新 `apps/worker/**` 時會由 [`.github/workflows/deploy-worker.yml`](../.github/workflows/deploy-worker.yml) 自動驗證並執行 `wrangler deploy`。

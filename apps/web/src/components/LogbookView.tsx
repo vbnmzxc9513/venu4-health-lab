@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   getTodayInTimezone,
   isEffectiveBaselineExcluded,
@@ -23,8 +23,11 @@ import {
   type ServerHealthStatus,
 } from '../api';
 import {
-  getHealthConnectStatus,
+  checkNativeHealthConnectAvailability,
+  openNativeHealthConnectSettings,
+  requestNativeHealthConnectPermissions,
   syncFromNativeHealthConnect,
+  type HealthConnectAvailabilityResult,
 } from '../native/healthConnect';
 
 interface Props {
@@ -91,12 +94,30 @@ export function LogbookView({
   const [flushingDrive, setFlushingDrive] = useState(false);
   const [flushMsg, setFlushMsg] = useState<string | null>(null);
 
-  // Android Health Connect Bridge & Manual Smart Scale Quick Push
-  const hcInfo = getHealthConnectStatus();
+  // Android Health Connect Native Plugin Status & Manual Smart Scale Quick Push
+  const [hcInfo, setHcInfo] = useState<HealthConnectAvailabilityResult>({
+    isAndroidNative: false,
+    available: false,
+    availability: 'web_browser',
+    grantedCount: 0,
+    totalCount: 9,
+    allGranted: false,
+    statusMessage: '偵測 Android Health Connect 狀態中...',
+  });
   const [hcSyncMsg, setHcSyncMsg] = useState<string | null>(null);
   const [hcWeight, setHcWeight] = useState('');
   const [hcBodyFat, setHcBodyFat] = useState('');
   const [hcBusy, setHcBusy] = useState(false);
+  const [diagCopied, setDiagCopied] = useState(false);
+
+  const refreshHcStatus = async () => {
+    const res = await checkNativeHealthConnectAvailability();
+    setHcInfo(res);
+  };
+
+  useEffect(() => {
+    refreshHcStatus();
+  }, []);
 
   // Issued OAuth Tokens Management
   const [oauthTokens, setOauthTokens] = useState<IssuedOAuthTokenSummary[] | null>(null);
@@ -558,12 +579,40 @@ export function LogbookView({
             <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-1">
                 <strong>Garmin Personal API 實機診斷（{diagReport.checkedDate}）</strong>
-                <span className={diagReport.tokenExchanged ? 'text-[var(--success)]' : 'text-[var(--error)]'}>
-                  {diagReport.tokenExchanged
-                    ? `Token ✓ (${diagReport.tokenSource})`
-                    : `Token ✕ ${diagReport.tokenError ?? ''}`}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className={diagReport.tokenExchanged ? 'text-[var(--success)]' : 'text-[var(--error)]'}>
+                    {diagReport.tokenExchanged
+                      ? `Token ✓ (${diagReport.tokenSource})`
+                      : `Token ✕ ${diagReport.tokenError ?? ''}`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(JSON.stringify(diagReport, null, 2));
+                        setDiagCopied(true);
+                        setTimeout(() => setDiagCopied(false), 1600);
+                      } catch {
+                        // ignore clipboard errors
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] cursor-pointer"
+                  >
+                    {diagCopied ? '已複製 ✓' : '複製診斷 JSON'}
+                  </button>
+                </div>
               </div>
+              {diagReport.parsedPreview && (
+                <div className="p-2 rounded bg-[var(--card)] border border-[var(--border)] font-mono text-[11px] text-[var(--muted)]">
+                  解析預覽：HRV {diagReport.parsedPreview.hrvNightMs ?? 'null'}ms · RHR{' '}
+                  {diagReport.parsedPreview.restingHr ?? 'null'} · 睡眠{' '}
+                  {diagReport.parsedPreview.sleepTotalMinutes ?? 'null'}m · BB{' '}
+                  {diagReport.parsedPreview.bodyBatteryWake ?? 'null'}/+{diagReport.parsedPreview.bodyBatteryCharged ?? 'null'} · 壓力{' '}
+                  {diagReport.parsedPreview.stressAvg ?? 'null'}/{diagReport.parsedPreview.stressNightAvg ?? 'null'} · 皮溫{' '}
+                  {diagReport.parsedPreview.skinTempDeviationC ?? 'null'}°C · 步數 {diagReport.parsedPreview.totalSteps} · 體重{' '}
+                  {diagReport.parsedPreview.weightKg ?? 'null'}kg
+                </div>
+              )}
               {diagReport.endpoints.length > 0 && (
                 <div className="space-y-1">
                   {diagReport.endpoints.map((ep) => (
@@ -749,14 +798,46 @@ export function LogbookView({
             </div>
           )}
           <div className="flex flex-wrap gap-2">
+            {hcInfo.isAndroidNative && hcInfo.available && !hcInfo.allGranted && (
+              <button
+                type="button"
+                disabled={hcBusy}
+                onClick={async () => {
+                  setHcBusy(true);
+                  setHcSyncMsg(null);
+                  try {
+                    const perm = await requestNativeHealthConnectPermissions();
+                    setHcSyncMsg(`已授權 ${perm.grantedCount}/${perm.totalCount} 項 Health Connect 讀取權限`);
+                    await refreshHcStatus();
+                  } catch (err) {
+                    setHcSyncMsg(err instanceof Error ? err.message : '無法開啟 Health Connect 權限頁');
+                  } finally {
+                    setHcBusy(false);
+                  }
+                }}
+                className="px-3 py-2 rounded-lg border border-[var(--primary)] text-[var(--primary)] bg-[var(--bg)] font-medium cursor-pointer"
+              >
+                授權 Health Connect ({hcInfo.grantedCount}/{hcInfo.totalCount})
+              </button>
+            )}
             <button
               type="button"
-              disabled={hcBusy || !hcInfo.pluginDetected}
+              disabled={hcBusy || !hcInfo.available}
               onClick={handleNativeHcSync}
               className="px-3.5 py-2 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] font-medium cursor-pointer disabled:opacity-50"
             >
               {hcBusy ? '同步中...' : '從 Android Health Connect 同步 7 天'}
             </button>
+            {hcInfo.isAndroidNative && (
+              <button
+                type="button"
+                disabled={hcBusy}
+                onClick={() => openNativeHealthConnectSettings().catch(() => {})}
+                className="px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] cursor-pointer"
+              >
+                系統設定
+              </button>
+            )}
           </div>
           <div className="pt-2 border-t border-[var(--border)] space-y-2">
             <div className="text-[var(--muted)]">快速測試多來源匯流（模擬藍牙體重計經 Health Connect 上傳）：</div>

@@ -338,4 +338,17 @@ describe('v0.4.0 Architecture Hardening: Failure Injection, Multi-Source Merge, 
     );
     expect(revokedRes.status).toBe(401);
   });
+
+  it('triggers Garmin schema-drift warning when 3 consecutive worn days have steps > 1000 but null HRV & sleep', async () => {
+    const svc = new VaultService(new InMemoryVaultRepository());
+    const days = ['2026-12-12', '2026-12-13', '2026-12-14'].map((d) => {
+      const m = createEmptyDailyMetrics(d, `${d}T08:00:00Z`);
+      m.steps = { total: 6500, workoutSteps: 0, neatSteps: 6500 };
+      return m;
+    });
+    await svc.upsertGarminMetrics(days);
+
+    const bundle = await svc.computeDashboardBundle();
+    expect(bundle.syncStatus.lastGarminError).toContain('診斷 Garmin API');
+  });
 });

@@ -212,7 +212,8 @@ describe('Route B: OAuth 2.0 DCR + PKCE S256, Garmin Upgrades, Drive Archives & 
     expect(report1.ok).toBe(true);
     expect(report1.tokenExchanged).toBe(true);
     expect(report1.tokenSource).toBe('fresh_exchange');
-    expect(hrvCalls).toBe(2);
+    expect(hrvCalls).toBeGreaterThanOrEqual(2);
+    expect(report1.parsedPreview?.hrvNightMs).toBe(68);
     expect(tokenCalls).toBe(1);
 
     const client2 = new GarminPersonalApiClient('GCDC_test_key', 'https://personal.connectapi.garmin.com', kv, {

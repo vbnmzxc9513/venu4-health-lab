@@ -1,84 +1,146 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import type { HealthConnectDailyPayload } from '@venu4/shared';
 import { ingestHealthConnectRecords } from '../api';
 
-export interface HealthConnectAvailability {
+export interface HealthConnectAvailabilityResult {
   isAndroidNative: boolean;
-  pluginDetected: boolean;
+  available: boolean;
+  availability: 'available' | 'provider_update_required' | 'unavailable' | 'web_browser';
+  grantedCount: number;
+  totalCount: number;
+  allGranted: boolean;
   statusMessage: string;
 }
 
-interface NativeHealthConnectBridge {
-  checkAvailability?: () => Promise<{ availability?: string }>;
-  requestPermissions?: (opts: { read: string[] }) => Promise<{ granted?: boolean }>;
-  readDailySummary?: (opts: { days: number }) => Promise<{ records?: HealthConnectDailyPayload[] }>;
+interface NativeHealthConnectPlugin {
+  checkAvailability(): Promise<{
+    availability: 'available' | 'provider_update_required' | 'unavailable';
+    available: boolean;
+    grantedCount: number;
+    totalCount: number;
+    allGranted?: boolean;
+  }>;
+  requestPermissions(): Promise<{
+    granted: boolean;
+    allGranted: boolean;
+    grantedCount: number;
+    totalCount: number;
+    grantedPermissions: string[];
+  }>;
+  openHealthConnectSettings(): Promise<{ opened: boolean }>;
+  readDailySummary(opts: { days: number }): Promise<{
+    records: HealthConnectDailyPayload[];
+    daysScanned: number;
+    grantedCount: number;
+  }>;
 }
 
-function getNativeBridge(): NativeHealthConnectBridge | null {
-  const w = window as unknown as {
-    Capacitor?: { Plugins?: { HealthConnect?: NativeHealthConnectBridge } };
-  };
-  return w.Capacitor?.Plugins?.HealthConnect ?? null;
+const NativeHealthConnect = registerPlugin<NativeHealthConnectPlugin>('HealthConnect');
+
+export function isAndroidNativeRuntime(): boolean {
+  return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 }
 
-/**
- * Checks whether the app is running inside Capacitor Android and whether a native Health Connect bridge plugin is registered.
- */
-export function getHealthConnectStatus(): HealthConnectAvailability {
-  const isAndroidNative = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
-  const bridge = getNativeBridge();
-  if (!isAndroidNative) {
+export async function checkNativeHealthConnectAvailability(): Promise<HealthConnectAvailabilityResult> {
+  if (!isAndroidNativeRuntime()) {
     return {
       isAndroidNative: false,
-      pluginDetected: false,
-      statusMessage: '目前為瀏覽器模式；請安裝 Android APK 以啟用裝置端 Health Connect 原生讀取（仍可於此手動匯入測試資料）。',
+      available: false,
+      availability: 'web_browser',
+      grantedCount: 0,
+      totalCount: 9,
+      allGranted: false,
+      statusMessage:
+        '目前為網頁模式；安裝 Android APK 後即可直接讀取手機端 Android Health Connect（支援體重計、體脂、步數、睡眠與第三方運動）。',
     };
   }
-  if (!bridge) {
+  try {
+    const res = await NativeHealthConnect.checkAvailability();
+    const statusMessage =
+      res.availability === 'available'
+        ? `Android Health Connect 原生外掛已就緒（已授權 ${res.grantedCount}/${res.totalCount} 項唯讀權限）`
+        : res.availability === 'provider_update_required'
+          ? '請先從 Google Play 更新或啟用 Android Health Connect 服務'
+          : '此 Android 裝置不支援 Health Connect';
     return {
       isAndroidNative: true,
-      pluginDetected: false,
-      statusMessage:
-        '已偵測 Android 原生環境與後端匯流管線（POST /api/ingest/health-connect），待下一步掛載 Jetpack Health Connect 原生外掛即可一鍵自動讀取。',
+      available: Boolean(res.available),
+      availability: res.availability,
+      grantedCount: res.grantedCount ?? 0,
+      totalCount: res.totalCount ?? 9,
+      allGranted: Boolean(res.allGranted),
+      statusMessage,
+    };
+  } catch (err) {
+    return {
+      isAndroidNative: true,
+      available: false,
+      availability: 'unavailable',
+      grantedCount: 0,
+      totalCount: 9,
+      allGranted: false,
+      statusMessage: err instanceof Error ? err.message : '無法偵測 Health Connect 狀態',
     };
   }
-  return {
-    isAndroidNative: true,
-    pluginDetected: true,
-    statusMessage: 'Android Health Connect 原生橋接已就緒，可讀取體重計、體脂、步數與第三方運動並與 Garmin Venu 4 智慧合併。',
-  };
+}
+
+export async function requestNativeHealthConnectPermissions() {
+  return NativeHealthConnect.requestPermissions();
+}
+
+export async function openNativeHealthConnectSettings() {
+  return NativeHealthConnect.openHealthConnectSettings();
 }
 
 /**
- * Reads normalized daily payloads from native Health Connect (when plugin is mounted) and uploads them to the Worker.
+ * Checks/requests Health Connect read permissions, reads the last N days from Jetpack Health Connect,
+ * and uploads normalized daily records to Worker `POST /api/ingest/health-connect`.
  */
 export async function syncFromNativeHealthConnect(days = 7): Promise<{
   synced: boolean;
   count: number;
   message: string;
 }> {
-  const bridge = getNativeBridge();
-  if (!bridge || !bridge.readDailySummary) {
+  if (!isAndroidNativeRuntime()) {
     return {
       synced: false,
       count: 0,
-      message: '尚未掛載原生 Health Connect 外掛；後端多來源合併 API 已就緒。',
+      message: '原生讀取僅支援 Android APK；網頁端請使用下方快速匯入或手機安裝 APK。',
     };
   }
-  if (bridge.requestPermissions) {
-    await bridge.requestPermissions({
-      read: ['Weight', 'BodyFat', 'Steps', 'SleepSession', 'RestingHeartRate', 'HeartRateVariabilityRmssd', 'ExerciseSession'],
-    });
+
+  const avail = await NativeHealthConnect.checkAvailability();
+  if (!avail.available) {
+    return {
+      synced: false,
+      count: 0,
+      message: '請先於 Android 系統安裝／更新 Health Connect 服務。',
+    };
   }
-  const res = await bridge.readDailySummary({ days });
+
+  if ((avail.grantedCount ?? 0) === 0) {
+    const perm = await NativeHealthConnect.requestPermissions();
+    if (!perm.granted) {
+      return {
+        synced: false,
+        count: 0,
+        message: '未取得 Health Connect 讀取授權，已取消同步。',
+      };
+    }
+  }
+
+  const res = await NativeHealthConnect.readDailySummary({ days });
   const records = res.records ?? [];
   if (records.length === 0) {
-    return { synced: true, count: 0, message: `近 ${days} 天 Health Connect 無新紀錄` };
+    return { synced: true, count: 0, message: `近 ${days} 天 Health Connect 尚無可匯入的健康紀錄` };
   }
+
   const uploaded = await ingestHealthConnectRecords(records);
   return {
     synced: true,
     count: uploaded.localDemo ? records.length : uploaded.data.updated,
-    message: `已匯入 ${records.length} 天 Health Connect 紀錄並與 Garmin 數據完成合併`,
+    message: uploaded.localDemo
+      ? `已從手機 Health Connect 讀取 ${records.length} 天紀錄（示範模式未上傳；連上 Worker 後將自動合併並備份至 Google Drive）`
+      : `已同步 ${uploaded.data.updated} 天 Android Health Connect 紀錄並與 Garmin 智慧合併！`,
   };
 }
