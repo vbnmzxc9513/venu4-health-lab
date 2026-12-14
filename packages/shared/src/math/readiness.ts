@@ -7,6 +7,7 @@ import type {
   ReadinessAssessment,
   ReadinessLight,
 } from '../types.js';
+import { getTodayInTimezone, isEffectiveValidNight } from '../merge.js';
 import type { BodyAnalyticsSummary } from './body.js';
 import type { SrpeLoadDay } from './load.js';
 import type { SleepAnalyticsSummary } from './sleep.js';
@@ -135,7 +136,31 @@ export function computeDailyReadiness(params: {
   profile: PhysiologyProfile;
   healthEvents: HealthEvent[];
 }): ReadinessAssessment {
-  const { records, hrvSeries, srpeTrack, sleep, body, healthEvents } = params;
+  const { records, hrvSeries, srpeTrack, sleep, body, healthEvents, profile } = params;
+  if (records.length === 0 || hrvSeries.length === 0) {
+    return {
+      date: getTodayInTimezone(profile.timezone),
+      light: 'calibrating',
+      quadrant: 'missing_data',
+      calibrationStage: 'day_1_6',
+      prescription: '資料庫目前為空，請先執行 Garmin 同步或透過 Android Health Connect 匯入首筆生理紀錄。',
+      signals: [
+        {
+          tone: 'info',
+          title: '等待首次同步',
+          detail: '系統已連線且未混入示範假資料；建議先在「月曆與設定」執行歷史分段同步以建立 60 天個人基線。',
+        },
+      ],
+      redFlags: [],
+      divergence: {
+        status: 'no_hooper',
+        consecutiveDays: 0,
+        message: '尚未有生理與主觀紀錄。',
+      },
+      disclaimer: NON_MEDICAL_DISCLAIMER,
+    };
+  }
+
   const sorted = [...records].sort((a, b) => a.date.localeCompare(b.date));
   const latestRec = sorted[sorted.length - 1]!;
   const latestHrv = hrvSeries[hrvSeries.length - 1]!;
@@ -198,7 +223,7 @@ export function computeDailyReadiness(params: {
   }
 
   // Missing watch wear night
-  if (!latestRec.garmin.dataQuality.validNight || latestHrv.lnRmssd === null) {
+  if (!isEffectiveValidNight(latestRec) || latestHrv.lnRmssd === null) {
     signals.push({
       tone: 'info',
       title: '昨夜未戴錶或尚未同步',

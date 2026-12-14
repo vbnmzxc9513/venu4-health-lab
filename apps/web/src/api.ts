@@ -1,16 +1,19 @@
 import {
+  VAULT_SCHEMA_VERSION,
   type AgentSource,
   type AiConsultReview,
   type AuditEntry,
   type BehaviorEvent,
   type DailyVaultRecord,
   type ExpertProtocolId,
+  type HealthConnectDailyPayload,
   type HealthEvent,
   type HooperCheckin,
   type HrvDayAnalysis,
   type Nof1Experiment,
   type PhysiologyProfile,
   type ReadinessAssessment,
+  type SyncHealthStatus,
   type AerobicPmcDay,
   type AerobicZoneSummary,
   type BodyAnalyticsSummary,
@@ -26,10 +29,14 @@ import {
   computeSleepAnalytics,
   computeSrpeLoadTrack,
   generateDemoDataset,
+  getTodayInTimezone,
+  shiftIsoDate,
 } from '@venu4/shared';
 
 export interface DashboardBundle {
-  storageMode: 'google_drive' | 'memory_demo';
+  schemaVersion?: number;
+  storageMode: 'google_drive_do' | 'google_drive' | 'memory_local' | 'memory_demo';
+  syncStatus?: SyncHealthStatus;
   profile: PhysiologyProfile;
   records: DailyVaultRecord[];
   hrvSeries: HrvDayAnalysis[];
@@ -54,9 +61,11 @@ export interface ServerConfig {
 export interface ServerHealthStatus {
   ok: boolean;
   service?: string;
+  version?: string;
   garminConfigured?: boolean;
   driveConfigured?: boolean;
   kvConfigured?: boolean;
+  coordinatorBound?: boolean;
   oauthEnabled?: boolean;
   mcpEndpoint?: string;
   oauthMetadata?: string;
@@ -82,6 +91,16 @@ export interface GarminDiagnoseReport {
   endpoints: GarminEndpointDiagnostic[];
 }
 
+export interface IssuedOAuthTokenSummary {
+  tokenId: string;
+  clientId: string;
+  clientName: string;
+  inferredAgent: AgentSource;
+  scopes: string[];
+  issuedAt: string;
+  expiresAt: string;
+}
+
 export interface CheckinConflictPayload {
   conflict: true;
   error: string;
@@ -94,14 +113,35 @@ export interface CheckinConflictPayload {
 
 export type CheckinResult =
   | { status: 'ok' }
-  | { status: 'local_only' }
+  | { status: 'local_demo' }
   | { status: 'conflict'; payload: CheckinConflictPayload };
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+  }
+}
 
 const LS_BASE_URL = 'venu4_api_base_url';
 const LS_ACCESS_TOKEN = 'venu4_api_access_token';
 
+/**
+ * Only optional non-secret API base URL may be provided at build time.
+ * API_ACCESS_TOKEN is NEVER embedded in build artifacts (security fix for public APK/PWA builds).
+ */
 const ENV_API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
-const ENV_API_TOKEN = (import.meta.env.VITE_API_ACCESS_TOKEN as string | undefined) ?? '';
+
+export function isExplicitDemoQuery(): boolean {
+  try {
+    return new URLSearchParams(window.location.search).get('demo') === '1';
+  } catch {
+    return false;
+  }
+}
 
 export function getServerConfig(): ServerConfig {
   try {
@@ -109,11 +149,15 @@ export function getServerConfig(): ServerConfig {
     const storedToken = localStorage.getItem(LS_ACCESS_TOKEN);
     return {
       baseUrl: (storedUrl !== null ? storedUrl : ENV_API_BASE).trim().replace(/\/$/, ''),
-      accessToken: (storedToken !== null ? storedToken : ENV_API_TOKEN).trim(),
+      accessToken: (storedToken ?? '').trim(),
     };
   } catch {
-    return { baseUrl: ENV_API_BASE, accessToken: ENV_API_TOKEN };
+    return { baseUrl: ENV_API_BASE, accessToken: '' };
   }
+}
+
+export function isRemoteConfigured(): boolean {
+  return Boolean(getServerConfig().baseUrl) && !isExplicitDemoQuery();
 }
 
 export function saveServerConfig(cfg: ServerConfig): void {
@@ -141,6 +185,16 @@ function authHeaders(tokenOverride?: string): Record<string, string> {
   return h;
 }
 
+async function readErrorMessage(res: Response): Promise<string> {
+  try {
+    const json = (await res.json()) as { error?: string };
+    if (json?.error) return json.error;
+  } catch {
+    // ignore json parse failure
+  }
+  return `伺服器錯誤 (HTTP ${res.status})`;
+}
+
 export async function testServerConnection(cfg: ServerConfig): Promise<ServerHealthStatus> {
   const cleanUrl = cfg.baseUrl.trim().replace(/\/$/, '');
   if (!cleanUrl) return { ok: false, error: '請先填入 Cloudflare Worker 網址' };
@@ -148,7 +202,7 @@ export async function testServerConnection(cfg: ServerConfig): Promise<ServerHea
     const res = await fetch(`${cleanUrl}/api/health`, {
       headers: authHeaders(cfg.accessToken),
     });
-    if (!res.ok) return { ok: false, error: `伺服器回應 HTTP ${res.status}` };
+    if (!res.ok) return { ok: false, error: await readErrorMessage(res) };
     const data = (await res.json()) as ServerHealthStatus;
     return { ...data, ok: Boolean(data.ok) };
   } catch (err) {
@@ -159,7 +213,7 @@ export async function testServerConnection(cfg: ServerConfig): Promise<ServerHea
 export async function runGarminDiagnose(cfgOverride?: ServerConfig): Promise<GarminDiagnoseReport> {
   const cfg = cfgOverride ?? getServerConfig();
   const cleanUrl = cfg.baseUrl.trim().replace(/\/$/, '');
-  const fallbackDate = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  const fallbackDate = shiftIsoDate(getTodayInTimezone('Asia/Taipei'), -1);
   if (!cleanUrl) {
     return {
       ok: false,
@@ -180,7 +234,7 @@ export async function runGarminDiagnose(cfgOverride?: ServerConfig): Promise<Gar
         checkedDate: fallbackDate,
         tokenExchanged: false,
         tokenSource: 'failed',
-        tokenError: `伺服器回應 HTTP ${res.status}（請檢查 API Access Token）`,
+        tokenError: await readErrorMessage(res),
         endpoints: [],
       };
     }
@@ -197,14 +251,18 @@ export async function runGarminDiagnose(cfgOverride?: ServerConfig): Promise<Gar
   }
 }
 
-export function buildLocalBundle(raw: {
-  profile: PhysiologyProfile;
-  records: DailyVaultRecord[];
-  healthEvents: HealthEvent[];
-  reviews: AiConsultReview[];
-  experiments: Nof1Experiment[];
-  auditLogs: AuditEntry[];
-}): DashboardBundle {
+export function buildLocalBundle(
+  raw: {
+    profile: PhysiologyProfile;
+    records: DailyVaultRecord[];
+    healthEvents: HealthEvent[];
+    reviews: AiConsultReview[];
+    experiments: Nof1Experiment[];
+    auditLogs: AuditEntry[];
+    syncStatus?: SyncHealthStatus;
+  },
+  storageMode: DashboardBundle['storageMode'] = 'memory_demo'
+): DashboardBundle {
   const hrvSeries = computeHrvSeries(raw.records);
   const srpeTrack = computeSrpeLoadTrack(raw.records);
   const pmcTrack = computeAerobicPmcTrack(raw.records, raw.profile);
@@ -222,7 +280,8 @@ export function buildLocalBundle(raw: {
     healthEvents: raw.healthEvents,
   });
   return {
-    storageMode: 'memory_demo',
+    schemaVersion: VAULT_SCHEMA_VERSION,
+    storageMode,
     ...raw,
     hrvSeries,
     srpeTrack,
@@ -235,64 +294,154 @@ export function buildLocalBundle(raw: {
   };
 }
 
+/**
+ * Honest dashboard loader:
+ * - When a Worker URL is configured (and not `?demo=1`), failures THROW ApiRequestError instead of silently serving fake demo data!
+ * - When unconfigured or `?demo=1`, returns explicit local demo dataset.
+ */
 export async function fetchDashboard(): Promise<DashboardBundle> {
-  const { baseUrl } = getServerConfig();
-  if (baseUrl) {
-    try {
-      const res = await fetch(`${baseUrl}/api/dashboard`, { headers: authHeaders() });
-      if (res.ok) return (await res.json()) as DashboardBundle;
-    } catch {
-      // Fall back to local demo bundle when worker isn't reachable
-    }
+  if (!isRemoteConfigured()) {
+    return buildLocalBundle(generateDemoDataset(65), 'memory_demo');
   }
-  return buildLocalBundle(generateDemoDataset(65));
+  const { baseUrl } = getServerConfig();
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/api/dashboard`, { headers: authHeaders() });
+  } catch (err) {
+    throw new ApiRequestError(0, err instanceof Error ? `無法連線伺服器：${err.message}` : '無法連線伺服器');
+  }
+  if (!res.ok) {
+    throw new ApiRequestError(res.status, await readErrorMessage(res));
+  }
+  return (await res.json()) as DashboardBundle;
 }
 
-export async function postRemoteIfConfigured(
+/**
+ * Honest remote write helper:
+ * - Returns `{ localDemo: true }` ONLY when operating in explicit local demo mode.
+ * - Throws ApiRequestError on ANY HTTP/network failure when connected to a real server (never fakes success!).
+ */
+export async function postRemote<T = unknown>(
   path: string,
   body: unknown,
   method: 'POST' | 'PUT' = 'POST'
-) {
+): Promise<{ localDemo: true; data: null } | { localDemo: false; data: T }> {
+  if (!isRemoteConfigured()) {
+    return { localDemo: true, data: null };
+  }
   const { baseUrl } = getServerConfig();
-  if (!baseUrl) return null;
+  let res: Response;
   try {
-    const res = await fetch(`${baseUrl}${path}`, {
+    res = await fetch(`${baseUrl}${path}`, {
       method,
       headers: authHeaders(),
       body: JSON.stringify(body),
     });
-    if (res.ok) return await res.json();
-  } catch {
-    // Graceful local fallback
+  } catch (err) {
+    throw new ApiRequestError(0, err instanceof Error ? `網路寫入失敗：${err.message}` : '網路寫入失敗');
   }
-  return null;
+  if (!res.ok) {
+    throw new ApiRequestError(res.status, await readErrorMessage(res));
+  }
+  const data = (await res.json()) as T;
+  return { localDemo: false, data };
 }
 
 export async function postCheckinWithConflictHandling(body: {
   morningDate: string;
   hooper?: { sleep?: number; stress?: number; fatigue?: number; doms?: number; note?: string };
   behaviors?: Array<{ behaviorDate: string; tag: string; dose?: string; note?: string }>;
+  replaceBehaviors?: boolean;
   writtenBy: AgentSource;
   expectedVersion?: number;
   forceOverwrite?: boolean;
 }): Promise<CheckinResult> {
+  if (!isRemoteConfigured()) return { status: 'local_demo' };
   const { baseUrl } = getServerConfig();
-  if (!baseUrl) return { status: 'local_only' };
+  let res: Response;
   try {
-    const res = await fetch(`${baseUrl}/api/checkin`, {
+    res = await fetch(`${baseUrl}/api/checkin`, {
       method: 'POST',
       headers: authHeaders(),
       body: JSON.stringify(body),
     });
-    if (res.status === 409) {
-      const payload = (await res.json()) as CheckinConflictPayload;
-      return { status: 'conflict', payload };
-    }
-    if (res.ok) return { status: 'ok' };
-  } catch {
-    // Fallback to local state when offline
+  } catch (err) {
+    throw new ApiRequestError(0, err instanceof Error ? `網路寫入失敗：${err.message}` : '網路寫入失敗');
   }
-  return { status: 'local_only' };
+  if (res.status === 409) {
+    const payload = (await res.json()) as CheckinConflictPayload;
+    return { status: 'conflict', payload };
+  }
+  if (!res.ok) {
+    throw new ApiRequestError(res.status, await readErrorMessage(res));
+  }
+  return { status: 'ok' };
+}
+
+/**
+ * Frontend-driven 7-day chunked backfill so each chunk commits durably to SQLite + Google Drive
+ * without hitting Cloudflare Workers subrequest or duration limits.
+ */
+export async function runChunkedBackfill(
+  totalDays: number,
+  timezone: string | undefined,
+  onProgress?: (info: { doneChunks: number; totalChunks: number; rangeLabel: string }) => void
+): Promise<{ totalUpdated: number; chunksCompleted: number }> {
+  if (!isRemoteConfigured()) {
+    return { totalUpdated: 0, chunksCompleted: 0 };
+  }
+  const today = getTodayInTimezone(timezone);
+  const chunks: Array<{ startDate: string; endDate: string }> = [];
+  let cursorEnd = today;
+  let remaining = Math.max(1, Math.min(90, totalDays));
+  while (remaining > 0) {
+    const span = Math.min(7, remaining);
+    const startDate = shiftIsoDate(cursorEnd, -(span - 1));
+    chunks.push({ startDate, endDate: cursorEnd });
+    cursorEnd = shiftIsoDate(startDate, -1);
+    remaining -= span;
+  }
+
+  let totalUpdated = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i]!;
+    onProgress?.({
+      doneChunks: i,
+      totalChunks: chunks.length,
+      rangeLabel: `${c.startDate} ~ ${c.endDate}`,
+    });
+    const res = await postRemote<{ updated?: number }>('/api/sync', c);
+    if (!res.localDemo) {
+      totalUpdated += res.data.updated ?? 0;
+    }
+    onProgress?.({
+      doneChunks: i + 1,
+      totalChunks: chunks.length,
+      rangeLabel: `${c.startDate} ~ ${c.endDate}`,
+    });
+  }
+  return { totalUpdated, chunksCompleted: chunks.length };
+}
+
+export async function ingestHealthConnectRecords(records: HealthConnectDailyPayload[]) {
+  return postRemote<{ saved: boolean; updated: number }>('/api/ingest/health-connect', { records });
+}
+
+export async function flushDriveSyncQueue() {
+  return postRemote<{ flushed: number; remaining: number; error?: string }>('/api/drive/flush', {});
+}
+
+export async function fetchIssuedOAuthTokens(): Promise<IssuedOAuthTokenSummary[]> {
+  if (!isRemoteConfigured()) return [];
+  const { baseUrl } = getServerConfig();
+  const res = await fetch(`${baseUrl}/api/oauth/tokens`, { headers: authHeaders() });
+  if (!res.ok) throw new ApiRequestError(res.status, await readErrorMessage(res));
+  const json = (await res.json()) as { tokens?: IssuedOAuthTokenSummary[] };
+  return json.tokens ?? [];
+}
+
+export async function revokeIssuedOAuthToken(tokenId: string): Promise<void> {
+  await postRemote('/api/oauth/tokens/revoke', { tokenId });
 }
 
 export function getMcpEndpointUrl(): string {

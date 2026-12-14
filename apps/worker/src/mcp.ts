@@ -1,65 +1,208 @@
-import type { AgentSource, ExpertProtocolId, Nof1Experiment } from '@venu4/shared';
-import type { GoogleDriveVault } from './drive.js';
+import {
+  type AgentSource,
+  getTodayInTimezone,
+  shiftIsoDate,
+} from '@venu4/shared';
+import { z } from 'zod';
+import type { VaultService } from './domain/commands.js';
+import {
+  AiReviewInputSchema,
+  BodyPulseInputSchema,
+  CheckinInputSchema,
+  ExperimentInputSchema,
+  HealthEventInputSchema,
+  ProfilePatchSchema,
+  WorkoutContextInputSchema,
+  parseOrThrow,
+} from './domain/schemas.js';
 import type { GarminPersonalApiClient } from './garmin.js';
+import type { AuthContext } from './oauth.js';
 
-interface JsonRpcRequest {
+export interface JsonRpcRequest {
   jsonrpc: '2.0';
   id?: string | number | null;
   method: string;
   params?: Record<string, unknown>;
 }
 
-const MCP_TOOLS = [
+export interface McpResponseEnvelope {
+  status: number;
+  body: Record<string, unknown> | null;
+}
+
+/** Minimal Vault gateway interface satisfied by both VaultService and DurableObject proxy */
+export type McpVaultGateway = Pick<
+  VaultService,
+  | 'computeDashboardBundle'
+  | 'upsertGarminMetrics'
+  | 'writeDailyCheckin'
+  | 'writeWorkoutContext'
+  | 'writeHealthEvent'
+  | 'writeBodyPulse'
+  | 'saveAiReview'
+  | 'manageExperiment'
+  | 'updateProfile'
+>;
+
+interface ToolSpec {
+  name: string;
+  requiredScope: 'health:read' | 'health:write';
+  description: string;
+  inputSchema: Record<string, unknown>;
+  run: (
+    args: Record<string, unknown>,
+    ctx: {
+      vault: McpVaultGateway;
+      garminClient: GarminPersonalApiClient | null;
+      actor: AgentSource;
+    }
+  ) => Promise<unknown>;
+}
+
+const EmptyArgsSchema = z.object({}).passthrough();
+
+export const MCP_TOOL_REGISTRY: ToolSpec[] = [
   // READ TOOLS
   {
     name: 'get_today_briefing',
+    requiredScope: 'health:read',
     description:
-      'Read today readiness light, corrected HRV x RHR 4-quadrant, 60d ln(rMSSD) SWC band, clinical red flags, dual-track load, and today Hooper check-in.',
+      'Read today readiness light, corrected HRV x RHR 4-quadrant, 60d ln(rMSSD) SWC band, clinical red flags, dual-track load, sync status, and today Hooper check-in.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    run: async (_args, { vault }) => {
+      const b = await vault.computeDashboardBundle();
+      const latestRec = b.records[b.records.length - 1] ?? null;
+      const latestHrv = b.hrvSeries[b.hrvSeries.length - 1] ?? null;
+      const latestSrpe = b.srpeTrack[b.srpeTrack.length - 1] ?? null;
+      const latestPmc = b.pmcTrack[b.pmcTrack.length - 1] ?? null;
+      return {
+        date: latestRec?.date ?? b.readiness.date,
+        storageMode: b.storageMode,
+        syncStatus: b.syncStatus,
+        readiness: b.readiness,
+        hrv: latestHrv,
+        sleep: b.sleep,
+        loadTrackA_sRPE: latestSrpe,
+        loadTrackB_aerobicPMC: latestPmc,
+        aerobicZones: b.zones,
+        body: b.body,
+        dayFlags: latestRec?.dayFlags ?? null,
+        sources: latestRec?.sources ?? [],
+        hooper: latestRec?.hooper ?? null,
+        behaviors: latestRec?.behaviors ?? [],
+        activeExperiments: b.experiments.filter((e) => e.status === 'active'),
+      };
+    },
   },
   {
     name: 'get_trends',
+    requiredScope: 'health:read',
     description:
-      'Read multi-day time series (14..180 days) including ln(rMSSD)/RHR/CV%, Track A sRPE-TL Uncoupled ACWR, Track B aerobic hrTSS PMC, sleep debt, and body EWMA/NEAT.',
+      'Read multi-day time series (7..180 days) including ln(rMSSD)/RHR/CV%, Track A sRPE-TL Uncoupled ACWR, Track B aerobic hrTSS PMC, sleep debt, and body EWMA/NEAT.',
     inputSchema: {
       type: 'object',
       properties: {
-        days: { type: 'number', description: 'Number of days (default 30, max 180)' },
+        days: { type: 'number', description: 'Number of days (default 30, range 7..180)' },
       },
+    },
+    run: async (args, { vault }) => {
+      const parsed = parseOrThrow(
+        z.object({ days: z.number().int().min(7).max(180).optional().default(30) }),
+        args
+      );
+      const b = await vault.computeDashboardBundle();
+      return {
+        days: parsed.days,
+        hrvSeries: b.hrvSeries.slice(-parsed.days),
+        srpeTrack: b.srpeTrack.slice(-parsed.days),
+        pmcTrack: b.pmcTrack.slice(-parsed.days),
+        aerobicZones: b.zones,
+        sleep: b.sleep,
+        body: b.body,
+      };
     },
   },
   {
     name: 'get_lag_correlations',
+    requiredScope: 'health:read',
     description:
       'Read T+1 behavioral lag association matrix with sample size N thresholds, IQR, and co-occurrence confounding warnings.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    run: async (args, { vault }) => {
+      parseOrThrow(EmptyArgsSchema, args);
+      const b = await vault.computeDashboardBundle();
+      return { lagImpacts: b.attribution };
+    },
   },
   {
     name: 'list_consult_logs',
+    requiredScope: 'health:read',
     description:
       'Read shared cross-model AI consultant reviews, active constraints, and N-of-1 experiments written by GPT, Gemini, or Meta Muse.',
     inputSchema: {
       type: 'object',
       properties: {
-        limit: { type: 'number', description: 'Max reviews to return (default 5)' },
+        limit: { type: 'number', description: 'Max reviews to return (default 5, max 20)' },
       },
+    },
+    run: async (args, { vault }) => {
+      const parsed = parseOrThrow(
+        z.object({ limit: z.number().int().min(1).max(20).optional().default(5) }),
+        args
+      );
+      const b = await vault.computeDashboardBundle();
+      return {
+        reviews: b.reviews.slice(0, parsed.limit),
+        activeExperiments: b.experiments.filter((e) => e.status === 'active'),
+      };
     },
   },
   {
     name: 'sync_garmin_now',
-    description: 'Trigger an immediate read-only pull from Garmin Connect Personal API into Google Drive.',
+    requiredScope: 'health:write',
+    description:
+      'Trigger an immediate read-only pull from Garmin Connect Personal API (capped at 7 days per call for Workers reliability) and sync partitioned files to Google Drive.',
     inputSchema: {
       type: 'object',
       properties: {
-        days: { type: 'number', description: 'Lookback days to sync (default 3, max 30)' },
+        days: { type: 'number', description: 'Lookback days to sync (default 3, max 7)' },
       },
     },
+    run: async (args, { vault, garminClient }) => {
+      const parsed = parseOrThrow(
+        z.object({ days: z.number().int().min(1).max(7).optional().default(3) }),
+        args
+      );
+      if (!garminClient) {
+        return {
+          synced: false,
+          message: 'GARMIN_PERSONAL_API_KEY 尚未設定，無法連線 Garmin Personal API。',
+        };
+      }
+      const b = await vault.computeDashboardBundle();
+      const end = getTodayInTimezone(b.profile.timezone);
+      const start = shiftIsoDate(end, -(parsed.days - 1));
+      const fetched = await garminClient.fetchRangeDetailed(start, end);
+      const res = await vault.upsertGarminMetrics(
+        fetched.metrics,
+        fetched.rawByDate,
+        fetched.endpointErrors.length > 0 ? fetched.endpointErrors.slice(0, 3).join('; ') : undefined
+      );
+      return {
+        synced: true,
+        range: `${start}..${end}`,
+        recordsUpdated: res.updated,
+        endpointWarnings: fetched.endpointErrors.length,
+      };
+    },
   },
+
   // CONTROLLED WRITE TOOLS (Garmin raw biometrics are strictly immutable; zero delete tools)
   {
     name: 'log_daily_checkin',
+    requiredScope: 'health:write',
     description:
-      'Log or field-merge daily Hooper Index (1=best..7=worst) and explicitly dated behavior tags (T-1 last-night retro or T today). Never alters raw Garmin biometrics.',
+      'Log or field-merge daily Hooper Index (1=best..7=worst) and explicitly dated behavior tags (T-1 last-night retro or T today). Omitting Hooper scores will NOT create a fake Hooper entry. Never alters raw Garmin biometrics.',
     inputSchema: {
       type: 'object',
       required: ['morningDate'],
@@ -83,14 +226,43 @@ const MCP_TOOLS = [
             },
           },
         },
+        expectedVersion: { type: 'number' },
         sourceAgent: { type: 'string', enum: ['gpt', 'gemini', 'muse', 'web_ui'] },
       },
+    },
+    run: async (args, { vault, actor }) => {
+      const hasAnyHooper =
+        args.sleep !== undefined ||
+        args.stress !== undefined ||
+        args.fatigue !== undefined ||
+        args.doms !== undefined ||
+        args.note !== undefined;
+      const validated = parseOrThrow(CheckinInputSchema, {
+        morningDate: args.morningDate,
+        hooper: hasAnyHooper
+          ? {
+              sleep: args.sleep,
+              stress: args.stress,
+              fatigue: args.fatigue,
+              doms: args.doms,
+              note: args.note,
+            }
+          : undefined,
+        behaviors: args.behaviors,
+        expectedVersion: args.expectedVersion,
+        writtenBy: actor,
+      });
+      const res = await vault.writeDailyCheckin({
+        ...validated,
+        writtenBy: actor,
+      });
+      return { saved: true, hooper: res.record.hooper ?? null, behaviors: res.record.behaviors, auditId: res.audit.id };
     },
   },
   {
     name: 'log_workout_context',
-    description:
-      'Attach full 0-10 Foster sRPE and optional joint pain flag to a specific workout activity.',
+    requiredScope: 'health:write',
+    description: 'Attach full 0-10 Foster sRPE and optional joint pain flag to a specific workout activity.',
     inputSchema: {
       type: 'object',
       required: ['activityId', 'date', 'durationMinutes', 'srpe', 'modality'],
@@ -105,11 +277,28 @@ const MCP_TOOLS = [
         sourceAgent: { type: 'string', enum: ['gpt', 'gemini', 'muse', 'web_ui'] },
       },
     },
+    run: async (args, { vault, actor }) => {
+      const validated = parseOrThrow(WorkoutContextInputSchema, {
+        activityId: args.activityId,
+        date: args.date,
+        durationMinutes: args.durationMinutes,
+        srpe: args.srpe,
+        modality: args.modality,
+        painFlag:
+          args.painLocation && args.painSeverity !== undefined
+            ? { location: args.painLocation, severity: args.painSeverity }
+            : undefined,
+        writtenBy: actor,
+      });
+      const audit = await vault.writeWorkoutContext({ ...validated, writtenBy: actor });
+      return { saved: true, auditId: audit.id };
+    },
   },
   {
     name: 'log_health_event',
+    requiredScope: 'health:write',
     description:
-      'Mark an illness, injury, travel/jetlag, medication, or vaccine period with baselineExcluded=true to protect the 60-day SWC baseline.',
+      'Mark an illness, injury, travel/jetlag, medication, or vaccine period with baselineExcluded=true in decoupled dayFlags to protect the 60-day SWC baseline.',
     inputSchema: {
       type: 'object',
       required: ['eventType', 'startDate', 'endDate'],
@@ -122,10 +311,17 @@ const MCP_TOOLS = [
         sourceAgent: { type: 'string', enum: ['gpt', 'gemini', 'muse', 'web_ui'] },
       },
     },
+    run: async (args, { vault, actor }) => {
+      const validated = parseOrThrow(HealthEventInputSchema, { ...args, writtenBy: actor });
+      const res = await vault.writeHealthEvent({ ...validated, writtenBy: actor });
+      return { saved: true, event: res.event, auditId: res.audit.id };
+    },
   },
   {
     name: 'log_body_and_nutrition_pulse',
-    description: 'Log low-friction weekly waist (cm), protein adherence, hydration, or creatine status.',
+    requiredScope: 'health:write',
+    description:
+      'Log low-friction weekly waist (cm), body fat (%), protein adherence, hydration, or creatine status (partial merge; untouched fields are preserved).',
     inputSchema: {
       type: 'object',
       required: ['date'],
@@ -139,9 +335,15 @@ const MCP_TOOLS = [
         sourceAgent: { type: 'string', enum: ['gpt', 'gemini', 'muse', 'web_ui'] },
       },
     },
+    run: async (args, { vault, actor }) => {
+      const validated = parseOrThrow(BodyPulseInputSchema, { ...args, writtenBy: actor });
+      const audit = await vault.writeBodyPulse({ ...validated, writtenBy: actor });
+      return { saved: true, auditId: audit.id };
+    },
   },
   {
     name: 'save_ai_review',
+    requiredScope: 'health:write',
     description:
       'Save a structured expert review and active constraints to shared cross-model memory in Google Drive.',
     inputSchema: {
@@ -158,9 +360,24 @@ const MCP_TOOLS = [
         sourceAgent: { type: 'string', enum: ['gpt', 'gemini', 'muse'] },
       },
     },
+    run: async (args, { vault, actor }) => {
+      const validated = parseOrThrow(AiReviewInputSchema, { ...args, sourceAgent: actor });
+      const rev = await vault.saveAiReview({
+        date: validated.date,
+        protocol: validated.protocol,
+        sourceAgent: actor,
+        title: validated.title,
+        summary: validated.summary,
+        actionItems: validated.actionItems,
+        activeConstraints: validated.activeConstraints,
+        redFlags: Array.isArray(args.redFlags) ? args.redFlags.map(String) : [],
+      });
+      return { saved: true, review: rev };
+    },
   },
   {
     name: 'manage_experiment',
+    requiredScope: 'health:write',
     description:
       'Create a 14-day N-of-1 single-variable experiment (strictly Tier-1 primaryMetric), log daily adherence, or mark complete.',
     inputSchema: {
@@ -182,10 +399,17 @@ const MCP_TOOLS = [
         sourceAgent: { type: 'string', enum: ['gpt', 'gemini', 'muse', 'web_ui'] },
       },
     },
+    run: async (args, { vault, actor }) => {
+      const validated = parseOrThrow(ExperimentInputSchema, { ...args, writtenBy: actor });
+      const exp = await vault.manageExperiment({ ...validated, writtenBy: actor });
+      return { saved: true, experiment: exp };
+    },
   },
   {
     name: 'update_physiology_profile',
-    description: 'Update personal calibration settings (HRmax, LTHR, sleep target, body phase, custom tags).',
+    requiredScope: 'health:write',
+    description:
+      'Update personal calibration settings (HRmax, LTHR, sleep target, body phase, timezone, custom tags). Untouched fields are preserved.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -194,235 +418,154 @@ const MCP_TOOLS = [
         sleepTargetMinutes: { type: 'number' },
         dailyNeatStepGoal: { type: 'number' },
         bodyGoalPhase: { type: 'string', enum: ['cut', 'maintain', 'bulk'] },
+        timezone: { type: 'string' },
         sourceAgent: { type: 'string', enum: ['gpt', 'gemini', 'muse', 'web_ui'] },
       },
     },
+    run: async (args, { vault, actor }) => {
+      const validated = parseOrThrow(ProfilePatchSchema, {
+        hrMax: args.hrMax,
+        lthr: args.lthr,
+        sleepTargetMinutes: args.sleepTargetMinutes,
+        dailyNeatStepGoal: args.dailyNeatStepGoal,
+        bodyGoalPhase: args.bodyGoalPhase,
+        timezone: args.timezone,
+      });
+      const prof = await vault.updateProfile(validated, actor);
+      return { saved: true, profile: prof };
+    },
   },
-] as const;
+];
+
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 export async function handleMcpJsonRpc(
   reqBody: JsonRpcRequest,
-  vault: GoogleDriveVault,
-  garminClient: GarminPersonalApiClient | null
-): Promise<Record<string, unknown>> {
+  vault: McpVaultGateway,
+  garminClient: GarminPersonalApiClient | null,
+  authCtx?: AuthContext
+): Promise<McpResponseEnvelope> {
+  // JSON-RPC notifications (no id) must return HTTP 202 with empty body per MCP Streamable HTTP spec
+  if (reqBody.id === undefined && reqBody.method.startsWith('notifications/')) {
+    return { status: 202, body: null };
+  }
+
   const id = reqBody.id ?? null;
 
   if (reqBody.method === 'initialize') {
+    const requested = typeof reqBody.params?.protocolVersion === 'string' ? reqBody.params.protocolVersion : '';
+    const negotiated = SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+      ? requested
+      : SUPPORTED_PROTOCOL_VERSIONS[0]!;
     return {
-      jsonrpc: '2.0',
-      id,
-      result: {
-        protocolVersion: '2025-06-18',
-        capabilities: { tools: { listChanged: false } },
-        serverInfo: {
-          name: 'venu4-health-lab-mcp',
-          version: '0.1.0',
+      status: 200,
+      body: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: negotiated,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: {
+            name: 'venu4-health-lab-mcp',
+            version: '0.4.0',
+          },
         },
       },
     };
   }
 
-  if (reqBody.method === 'notifications/initialized' || reqBody.method === 'ping') {
-    return { jsonrpc: '2.0', id, result: {} };
+  if (reqBody.method === 'ping' || reqBody.method === 'notifications/initialized') {
+    return { status: 200, body: { jsonrpc: '2.0', id, result: {} } };
   }
 
   if (reqBody.method === 'tools/list') {
     return {
-      jsonrpc: '2.0',
-      id,
-      result: { tools: MCP_TOOLS },
+      status: 200,
+      body: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          tools: MCP_TOOL_REGISTRY.map((t) => ({
+            name: t.name,
+            description: t.description,
+            inputSchema: t.inputSchema,
+          })),
+        },
+      },
     };
   }
 
   if (reqBody.method === 'tools/call') {
     const name = String(reqBody.params?.name ?? '');
     const args = (reqBody.params?.arguments ?? {}) as Record<string, unknown>;
-    const sourceAgent = (args.sourceAgent as AgentSource | undefined) ?? 'gpt';
-
-    try {
-      let payload: unknown;
-
-      if (name === 'get_today_briefing') {
-        const b = await vault.computeDashboardBundle();
-        const latestRec = b.records[b.records.length - 1]!;
-        const latestHrv = b.hrvSeries[b.hrvSeries.length - 1]!;
-        const latestSrpe = b.srpeTrack[b.srpeTrack.length - 1]!;
-        const latestPmc = b.pmcTrack[b.pmcTrack.length - 1]!;
-        payload = {
-          date: latestRec.date,
-          readiness: b.readiness,
-          hrv: latestHrv,
-          sleep: b.sleep,
-          loadTrackA_sRPE: latestSrpe,
-          loadTrackB_aerobicPMC: latestPmc,
-          aerobicZones: b.zones,
-          body: b.body,
-          hooper: latestRec.hooper ?? null,
-          behaviors: latestRec.behaviors,
-          activeExperiments: b.experiments.filter((e) => e.status === 'active'),
-        };
-      } else if (name === 'get_trends') {
-        const days = Math.max(7, Math.min(180, Number(args.days ?? 30)));
-        const b = await vault.computeDashboardBundle();
-        payload = {
-          days,
-          hrvSeries: b.hrvSeries.slice(-days),
-          srpeTrack: b.srpeTrack.slice(-days),
-          pmcTrack: b.pmcTrack.slice(-days),
-          aerobicZones: b.zones,
-          sleep: b.sleep,
-          body: b.body,
-        };
-      } else if (name === 'get_lag_correlations') {
-        const b = await vault.computeDashboardBundle();
-        payload = { lagImpacts: b.attribution };
-      } else if (name === 'list_consult_logs') {
-        const limit = Math.max(1, Math.min(20, Number(args.limit ?? 5)));
-        const b = await vault.computeDashboardBundle();
-        payload = {
-          reviews: b.reviews.slice(0, limit),
-          activeExperiments: b.experiments.filter((e) => e.status === 'active'),
-        };
-      } else if (name === 'sync_garmin_now') {
-        const days = Math.max(1, Math.min(30, Number(args.days ?? 3)));
-        if (!garminClient) {
-          payload = {
-            synced: false,
-            mode: 'demo',
-            message: '尚未設定 GARMIN_PERSONAL_API_KEY，目前回傳示範資料集。',
-          };
-        } else {
-          const end = new Date().toISOString().slice(0, 10);
-          const startDt = new Date();
-          startDt.setUTCDate(startDt.getUTCDate() - (days - 1));
-          const start = startDt.toISOString().slice(0, 10);
-          const fetched = await garminClient.fetchRange(start, end);
-          const count = await vault.upsertGarminMetrics(fetched);
-          payload = { synced: true, range: `${start}..${end}`, recordsUpdated: count };
-        }
-      } else if (name === 'log_daily_checkin') {
-        const res = await vault.writeDailyCheckin({
-          morningDate: String(args.morningDate),
-          hooper: {
-            sleep: args.sleep !== undefined ? Number(args.sleep) : undefined,
-            stress: args.stress !== undefined ? Number(args.stress) : undefined,
-            fatigue: args.fatigue !== undefined ? Number(args.fatigue) : undefined,
-            doms: args.doms !== undefined ? Number(args.doms) : undefined,
-            note: args.note !== undefined ? String(args.note) : undefined,
-          },
-          behaviors: Array.isArray(args.behaviors)
-            ? (args.behaviors as Array<{ behaviorDate: string; tag: string; dose?: string; note?: string }>)
-            : undefined,
-          writtenBy: sourceAgent,
-        });
-        payload = { saved: true, hooper: res.record.hooper, auditId: res.audit.id };
-      } else if (name === 'log_workout_context') {
-        const audit = await vault.writeWorkoutContext({
-          activityId: String(args.activityId),
-          date: String(args.date),
-          durationMinutes: Number(args.durationMinutes),
-          srpe: Number(args.srpe),
-          modality: args.modality as 'strength' | 'aerobic' | 'mixed',
-          painFlag:
-            args.painLocation && args.painSeverity !== undefined
-              ? { location: String(args.painLocation), severity: Number(args.painSeverity) }
-              : undefined,
-          writtenBy: sourceAgent,
-        });
-        payload = { saved: true, auditId: audit.id };
-      } else if (name === 'log_health_event') {
-        const res = await vault.writeHealthEvent({
-          eventType: args.eventType as 'illness' | 'injury' | 'travel_jetlag' | 'medication' | 'vaccine',
-          startDate: String(args.startDate),
-          endDate: String(args.endDate),
-          baselineExcluded: args.baselineExcluded !== false,
-          note: args.note ? String(args.note) : undefined,
-          writtenBy: sourceAgent,
-        });
-        payload = { saved: true, event: res.event, auditId: res.audit.id };
-      } else if (name === 'log_body_and_nutrition_pulse') {
-        const audit = await vault.writeBodyPulse({
-          date: String(args.date),
-          waistCm: args.waistCm !== undefined ? Number(args.waistCm) : undefined,
-          bodyFatPct: args.bodyFatPct !== undefined ? Number(args.bodyFatPct) : undefined,
-          proteinHit: args.proteinHit !== undefined ? Boolean(args.proteinHit) : undefined,
-          hydrationOk: args.hydrationOk !== undefined ? Boolean(args.hydrationOk) : undefined,
-          creatineActive: args.creatineActive !== undefined ? Boolean(args.creatineActive) : undefined,
-          writtenBy: sourceAgent,
-        });
-        payload = { saved: true, auditId: audit.id };
-      } else if (name === 'save_ai_review') {
-        const rev = await vault.saveAiReview({
-          date: String(args.date),
-          protocol: args.protocol as ExpertProtocolId,
-          sourceAgent,
-          title: String(args.title),
-          summary: String(args.summary),
-          actionItems: Array.isArray(args.actionItems) ? args.actionItems.map(String) : [],
-          activeConstraints: Array.isArray(args.activeConstraints)
-            ? args.activeConstraints.map(String)
-            : [],
-          redFlags: Array.isArray(args.redFlags) ? args.redFlags.map(String) : [],
-        });
-        payload = { saved: true, review: rev };
-      } else if (name === 'manage_experiment') {
-        const exp = await vault.manageExperiment({
-          action: args.action as 'create' | 'log_adherence' | 'complete',
-          experimentId: args.experimentId ? String(args.experimentId) : undefined,
-          title: args.title ? String(args.title) : undefined,
-          hypothesis: args.hypothesis ? String(args.hypothesis) : undefined,
-          startDate: args.startDate ? String(args.startDate) : undefined,
-          durationDays: args.durationDays ? Number(args.durationDays) : undefined,
-          primaryMetric: args.primaryMetric as Nof1Experiment['primaryMetric'] | undefined,
-          adherenceDate: args.adherenceDate ? String(args.adherenceDate) : undefined,
-          adhered: args.adhered as 'yes' | 'no' | 'partial' | undefined,
-          writtenBy: sourceAgent,
-        });
-        payload = { saved: true, experiment: exp };
-      } else if (name === 'update_physiology_profile') {
-        const prof = await vault.updateProfile(
-          {
-            hrMax: args.hrMax !== undefined ? Number(args.hrMax) : undefined,
-            lthr: args.lthr !== undefined ? Number(args.lthr) : undefined,
-            sleepTargetMinutes:
-              args.sleepTargetMinutes !== undefined ? Number(args.sleepTargetMinutes) : undefined,
-            dailyNeatStepGoal:
-              args.dailyNeatStepGoal !== undefined ? Number(args.dailyNeatStepGoal) : undefined,
-            bodyGoalPhase: args.bodyGoalPhase as 'cut' | 'maintain' | 'bulk' | undefined,
-          },
-          sourceAgent
-        );
-        payload = { saved: true, profile: prof };
-      } else {
-        return {
+    const tool = MCP_TOOL_REGISTRY.find((t) => t.name === name);
+    if (!tool) {
+      return {
+        status: 200,
+        body: {
           jsonrpc: '2.0',
           id,
           error: { code: -32601, message: `Unknown MCP tool: ${name}` },
-        };
-      }
+        },
+      };
+    }
 
+    // Enforce OAuth scope when AuthContext is provided
+    if (authCtx && !authCtx.scopes.includes(tool.requiredScope)) {
       return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+        status: 200,
+        body: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: `Insufficient scope: requires ${tool.requiredScope}` }],
+          },
+        },
+      };
+    }
+
+    // Derive actor from authenticated OAuth clientId whenever available; only allow self-reported agent on static owner token
+    const selfReported =
+      typeof args.sourceAgent === 'string' &&
+      (['gpt', 'gemini', 'muse', 'web_ui'] as string[]).includes(args.sourceAgent)
+        ? (args.sourceAgent as AgentSource)
+        : undefined;
+    const actor: AgentSource = authCtx?.inferredAgent ?? selfReported ?? 'gpt';
+
+    try {
+      const payload = await tool.run(args, { vault, garminClient, actor });
+      return {
+        status: 200,
+        body: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+          },
         },
       };
     } catch (err) {
       return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          isError: true,
-          content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+        status: 200,
+        body: {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+          },
         },
       };
     }
   }
 
   return {
-    jsonrpc: '2.0',
-    id,
-    error: { code: -32601, message: `Unsupported method: ${reqBody.method}` },
+    status: 200,
+    body: {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${reqBody.method}` },
+    },
   };
 }

@@ -31,6 +31,12 @@ export interface SleepTimingResult {
   midSleepMinFromMidnight: number | null;
 }
 
+export interface GarminRangeFetchResult {
+  metrics: DailyGarminMetrics[];
+  rawByDate: Record<string, Record<string, unknown>>;
+  endpointErrors: string[];
+}
+
 const DEFAULT_BASE_URL = 'https://personal.connectapi.garmin.com';
 const MAX_STEP_STRESS_WINDOW = 28;
 const MAX_SLEEP_BB_WINDOW = 31;
@@ -65,7 +71,6 @@ export function splitDateRanges(
 function parseClockMinutes(ts: number | string | null | undefined): number | null {
   if (ts === null || ts === undefined || ts === '') return null;
   if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
-    // Garmin sleepStartTimestampLocal is epoch milliseconds shifted to local wall-clock time
     const ms = ts < 1e11 ? ts * 1000 : ts;
     const d = new Date(ms);
     if (Number.isNaN(d.getTime())) return null;
@@ -106,13 +111,11 @@ export function computeSleepTiming(
     };
   }
 
-  // Evening bedtimes (18:00..23:59) map to negative minutes before midnight (-360..-1)
   const bedtime = startClock >= 18 * 60 ? startClock - 1440 : startClock;
   let waketime = endClock;
   if (waketime < bedtime) {
     waketime += 1440;
   }
-  // Guard against inverted timestamps (> 20h duration)
   if (waketime - bedtime > 20 * 60) {
     waketime -= 1440;
   }
@@ -172,9 +175,10 @@ export class GarminPersonalApiClient {
       if (attempt < maxRetries) {
         const retryAfterRaw = res.headers.get('Retry-After');
         const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : Number.NaN;
-        const backoff = Number.isFinite(retryAfterSec) && retryAfterSec >= 0
-          ? Math.min(2500, retryAfterSec * 1000)
-          : Math.min(2500, this.retryBaseDelayMs * Math.pow(2, attempt));
+        const backoff =
+          Number.isFinite(retryAfterSec) && retryAfterSec >= 0
+            ? Math.min(2500, retryAfterSec * 1000)
+            : Math.min(2500, this.retryBaseDelayMs * Math.pow(2, attempt));
         await this.sleep(this.retryBaseDelayMs === 0 ? 0 : backoff);
       }
     }
@@ -222,7 +226,6 @@ export class GarminPersonalApiClient {
     }
 
     if (!token) throw new Error('Garmin returned an empty bearer token');
-    // Garmin Personal API bearer tokens live ~24 hours; cache safely for 23 hours in KV + memory
     const ttlSeconds = 23 * 3600;
     this.cachedToken = { token, expiresAtMs: now + ttlSeconds * 1000 };
     if (this.kv) {
@@ -251,9 +254,19 @@ export class GarminPersonalApiClient {
     return (await res.json()) as T;
   }
 
-  /**
-   * Diagnostic probe for verifying live Garmin Personal API token exchange and endpoint availability.
-   */
+  private async getJsonCaptured<T>(
+    path: string,
+    errors: string[],
+    label: string
+  ): Promise<T | null> {
+    try {
+      return await this.getJson<T>(path);
+    } catch (err) {
+      errors.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
   async diagnose(referenceDate?: string): Promise<GarminDiagnoseReport> {
     const dt = new Date();
     dt.setUTCDate(dt.getUTCDate() - 1);
@@ -362,12 +375,39 @@ export class GarminPersonalApiClient {
     };
   }
 
+  private async fetchAllActivities(
+    startIso: string,
+    endIso: string,
+    errors: string[]
+  ): Promise<Array<Record<string, unknown>>> {
+    const all: Array<Record<string, unknown>> = [];
+    const pageSize = 50;
+    for (let page = 0; page < 4; page++) {
+      const startOffset = page * pageSize;
+      const batch = await this.getJsonCaptured<Array<Record<string, unknown>>>(
+        `/activitylist-service/activities/search/activities?startDate=${startIso}&endDate=${endIso}&start=${startOffset}&limit=${pageSize}`,
+        errors,
+        `activities(p${page})`
+      );
+      if (!batch || batch.length === 0) break;
+      all.push(...batch);
+      if (batch.length < pageSize) break;
+    }
+    return all;
+  }
+
   /**
-   * Fetches and normalizes a date range using safe Garmin Personal API windows.
+   * Fetches a date range with paginated activities, bounded concurrency (3 days at a time),
+   * raw payload preservation, and captured endpoint error reporting.
    */
-  async fetchRange(startIso: string, endIso: string): Promise<DailyGarminMetrics[]> {
-    const hrvResp = await this.getJson<{ hrvSummaries?: Array<Record<string, unknown>> }>(
-      `/hrv-service/hrv/daily/${startIso}/${endIso}`
+  async fetchRangeDetailed(startIso: string, endIso: string): Promise<GarminRangeFetchResult> {
+    const endpointErrors: string[] = [];
+    const rawByDate: Record<string, Record<string, unknown>> = {};
+
+    const hrvResp = await this.getJsonCaptured<{ hrvSummaries?: Array<Record<string, unknown>> }>(
+      `/hrv-service/hrv/daily/${startIso}/${endIso}`,
+      endpointErrors,
+      'hrv'
     );
 
     const hrvMap = new Map<string, number>();
@@ -375,14 +415,12 @@ export class GarminPersonalApiClient {
       const d = String(item.calendarDate ?? '');
       const avg = Number(item.lastNightAvg ?? 0);
       if (d && avg > 0) hrvMap.set(d, avg);
+      if (d) rawByDate[d] = { ...(rawByDate[d] ?? {}), hrv: item };
     }
 
-    // Fetch activities across the period
-    const actsResp = await this.getJson<Array<Record<string, unknown>>>(
-      `/activitylist-service/activities/search/activities?startDate=${startIso}&endDate=${endIso}&limit=50`
-    );
+    const actsResp = await this.fetchAllActivities(startIso, endIso, endpointErrors);
     const workoutsByDate = new Map<string, WorkoutSummary[]>();
-    for (const a of actsResp ?? []) {
+    for (const a of actsResp) {
       const startLocal = String(a.startTimeLocal ?? '');
       const date = startLocal.slice(0, 10);
       if (!date) continue;
@@ -430,7 +468,6 @@ export class GarminPersonalApiClient {
       workoutsByDate.set(date, list);
     }
 
-    // Iterate 28-day chunks (respecting Garmin's 28d steps/stress & 31d sleep/Body Battery limits)
     const dayChunks = splitDateRanges(
       startIso,
       endIso,
@@ -439,156 +476,191 @@ export class GarminPersonalApiClient {
     const out: DailyGarminMetrics[] = [];
 
     for (const chunk of dayChunks) {
-      // Batch-fetch Body Battery report per 28-day window
-      const bbResp = await this.getJson<Array<Record<string, unknown>>>(
-        `/wellness-service/wellness/bodyBattery/reports/daily?startDate=${chunk.start}&endDate=${chunk.end}`
-      ).catch(() => null);
+      const bbResp = await this.getJsonCaptured<Array<Record<string, unknown>>>(
+        `/wellness-service/wellness/bodyBattery/reports/daily?startDate=${chunk.start}&endDate=${chunk.end}`,
+        endpointErrors,
+        `bodyBattery(${chunk.start})`
+      );
       const bbByDate = new Map<string, Record<string, unknown>>();
       for (const item of bbResp ?? []) {
         const key = String(item.date ?? item.calendarDate ?? '');
         if (key) bbByDate.set(key, item);
       }
 
+      // Build list of dates in chunk and fetch in bounded batches of 3 days
+      const dates: string[] = [];
       let cur = new Date(chunk.start + 'T00:00:00Z');
       const end = new Date(chunk.end + 'T00:00:00Z');
       while (cur <= end) {
-        const d = cur.toISOString().slice(0, 10);
-        const [hrResp, sleepResp, weightResp, summaryResp, stressResp] = await Promise.all([
-          this.getJson<Record<string, unknown>>(`/wellness-service/wellness/dailyHeartRate?date=${d}`).catch(
-            () => null
-          ),
-          this.getJson<Record<string, unknown>>(`/sleep-service/sleep/dailySleep?date=${d}`).catch(
-            () => null
-          ),
-          this.getJson<{ totalAverage?: { weight?: number } }>(
-            `/weight-service/weight/dateRange?startDate=${d}&endDate=${d}`
-          ).catch(() => null),
-          this.getJson<Record<string, unknown>>(
-            `/usersummary-service/usersummary/daily?calendarDate=${d}`
-          ).catch(() => null),
-          this.getJson<Record<string, unknown>>(`/wellness-service/wellness/dailyStress/${d}`).catch(
-            () => null
-          ),
-        ]);
-
-        const dto = (sleepResp?.dailySleepDTO ?? sleepResp ?? {}) as Record<string, unknown>;
-        const sleepSec = Number(dto.sleepTimeSeconds ?? 0);
-        const tstMin = sleepSec > 0 ? Math.round(sleepSec / 60) : null;
-        const hrvMs = hrvMap.get(d) ?? null;
-        const rhr =
-          asNullableNumber(hrResp?.restingHeartRate) ??
-          asNullableNumber(summaryResp?.restingHeartRate) ??
-          null;
-
-        const timing = computeSleepTiming(
-          dto.sleepStartTimestampLocal as number | string | undefined,
-          dto.sleepEndTimestampLocal as number | string | undefined
-        );
-
-        // Quality guard: sleep < 3h or both sleep & hrv missing -> invalidNight (never skews 60d SWC!)
-        const validNight = (tstMin !== null && tstMin >= 180) || hrvMs !== null;
-        const dayWorkouts = workoutsByDate.get(d) ?? [];
-        const workoutSteps = dayWorkouts.reduce((s, w) => s + (w.steps ?? 0), 0);
-        const totalSteps =
-          asNullableNumber(summaryResp?.totalSteps) ??
-          asNullableNumber(hrResp?.totalSteps) ??
-          workoutSteps;
-
-        // Garmin weight comes in grams -> convert to kg
-        const weightGrams = weightResp?.totalAverage?.weight;
-        const weightKg =
-          weightGrams && weightGrams > 20_000 ? Math.round((weightGrams / 1000) * 10) / 10 : null;
-
-        const bbDay = bbByDate.get(d);
-        const bbWake =
-          asNullableNumber(summaryResp?.bodyBatteryAtWakeTime) ??
-          asNullableNumber(bbDay?.bodyBatteryAtWakeTime) ??
-          asNullableNumber(dto.bodyBatteryAtWake) ??
-          null;
-        const bbHigh =
-          asNullableNumber(summaryResp?.bodyBatteryHighestValue) ??
-          asNullableNumber(bbDay?.highestValue) ??
-          null;
-        const bbLow =
-          asNullableNumber(summaryResp?.bodyBatteryLowestValue) ??
-          asNullableNumber(bbDay?.lowestValue) ??
-          null;
-        const bbCharged =
-          asNullableNumber(bbDay?.charged) ??
-          asNullableNumber(summaryResp?.bodyBatteryChargedValue) ??
-          asNullableNumber(dto.bodyBatteryChange) ??
-          null;
-        const bbDrained =
-          asNullableNumber(bbDay?.drained) ??
-          asNullableNumber(summaryResp?.bodyBatteryDrainedValue) ??
-          null;
-
-        const skinTemp =
-          asNullableNumber(dto.avgSkinTempDeviationC) ??
-          asNullableNumber(dto.skinTempDeviationC) ??
-          asNullableNumber(sleepResp?.avgSkinTempDeviationC) ??
-          null;
-
-        out.push({
-          date: d,
-          syncedAt: new Date().toISOString(),
-          dataQuality: {
-            validNight,
-            sleepHours: tstMin !== null ? Math.round((tstMin / 60) * 10) / 10 : null,
-            hrvCoveragePct: hrvMs !== null ? 90 : 0,
-            baselineExcluded: !validNight,
-            exclusionReason: !validNight ? '未配戴或有效睡眠不足 3 小時' : undefined,
-          },
-          hrvNightMs: hrvMs,
-          restingHr: rhr,
-          sleep: {
-            totalMinutes: tstMin,
-            deepMinutes: dto.deepSleepSeconds ? Math.round(Number(dto.deepSleepSeconds) / 60) : null,
-            remMinutes: dto.remSleepSeconds ? Math.round(Number(dto.remSleepSeconds) / 60) : null,
-            lightMinutes: dto.lightSleepSeconds ? Math.round(Number(dto.lightSleepSeconds) / 60) : null,
-            awakeMinutes: dto.awakeSleepSeconds ? Math.round(Number(dto.awakeSleepSeconds) / 60) : null,
-            score:
-              (dto.sleepScores as { overall?: { value?: number } } | undefined)?.overall?.value ?? null,
-            bedtimeMinFromMidnight: timing.bedtimeMinFromMidnight,
-            waketimeMinFromMidnight: timing.waketimeMinFromMidnight,
-            midSleepMinFromMidnight: timing.midSleepMinFromMidnight,
-          },
-          stress: {
-            avg:
-              asNullableNumber(summaryResp?.averageStressLevel) ??
-              asNullableNumber(stressResp?.overallStressLevel) ??
-              asNullableNumber(dto.averageStressLevel),
-            nightAvg: asNullableNumber(dto.avgSleepStress),
-            highMinutes:
-              secondsToNullableMinutes(summaryResp?.highStressDuration) ??
-              secondsToNullableMinutes(stressResp?.highStressDuration),
-            restMinutes:
-              secondsToNullableMinutes(summaryResp?.restStressDuration) ??
-              secondsToNullableMinutes(stressResp?.restStressDuration),
-          },
-          bodyBattery: {
-            wake: bbWake,
-            high: bbHigh,
-            low: bbLow,
-            charged: bbCharged,
-            drained: bbDrained,
-          },
-          respirationNightBrpm: asNullableNumber(dto.averageRespirationValue),
-          skinTempDeviationC: skinTemp,
-          spo2NightAvg: asNullableNumber(dto.averageSpO2Value),
-          steps: {
-            total: totalSteps,
-            workoutSteps,
-            neatSteps: Math.max(0, totalSteps - workoutSteps),
-          },
-          weightKg,
-          workouts: dayWorkouts,
-        });
-
+        dates.push(cur.toISOString().slice(0, 10));
         cur.setUTCDate(cur.getUTCDate() + 1);
+      }
+
+      for (let i = 0; i < dates.length; i += 3) {
+        const batchDates = dates.slice(i, i + 3);
+        const batchResults = await Promise.all(
+          batchDates.map(async (d) => {
+            const [hrResp, sleepResp, weightResp, summaryResp, stressResp] = await Promise.all([
+              this.getJsonCaptured<Record<string, unknown>>(
+                `/wellness-service/wellness/dailyHeartRate?date=${d}`,
+                endpointErrors,
+                `hr(${d})`
+              ),
+              this.getJsonCaptured<Record<string, unknown>>(
+                `/sleep-service/sleep/dailySleep?date=${d}`,
+                endpointErrors,
+                `sleep(${d})`
+              ),
+              this.getJsonCaptured<{ totalAverage?: { weight?: number } }>(
+                `/weight-service/weight/dateRange?startDate=${d}&endDate=${d}`,
+                endpointErrors,
+                `weight(${d})`
+              ),
+              this.getJsonCaptured<Record<string, unknown>>(
+                `/usersummary-service/usersummary/daily?calendarDate=${d}`,
+                endpointErrors,
+                `summary(${d})`
+              ),
+              this.getJsonCaptured<Record<string, unknown>>(
+                `/wellness-service/wellness/dailyStress/${d}`,
+                endpointErrors,
+                `stress(${d})`
+              ),
+            ]);
+
+            const bbDay = bbByDate.get(d);
+            rawByDate[d] = {
+              ...(rawByDate[d] ?? {}),
+              hr: hrResp,
+              sleep: sleepResp,
+              weight: weightResp,
+              summary: summaryResp,
+              stress: stressResp,
+              bodyBattery: bbDay ?? null,
+            };
+
+            const dto = (sleepResp?.dailySleepDTO ?? sleepResp ?? {}) as Record<string, unknown>;
+            const sleepSec = Number(dto.sleepTimeSeconds ?? 0);
+            const tstMin = sleepSec > 0 ? Math.round(sleepSec / 60) : null;
+            const hrvMs = hrvMap.get(d) ?? null;
+            const rhr =
+              asNullableNumber(hrResp?.restingHeartRate) ??
+              asNullableNumber(summaryResp?.restingHeartRate) ??
+              null;
+
+            const timing = computeSleepTiming(
+              dto.sleepStartTimestampLocal as number | string | undefined,
+              dto.sleepEndTimestampLocal as number | string | undefined
+            );
+
+            const validNight = (tstMin !== null && tstMin >= 180) || hrvMs !== null;
+            const dayWorkouts = workoutsByDate.get(d) ?? [];
+            const workoutSteps = dayWorkouts.reduce((s, w) => s + (w.steps ?? 0), 0);
+            const totalSteps =
+              asNullableNumber(summaryResp?.totalSteps) ??
+              asNullableNumber(hrResp?.totalSteps) ??
+              workoutSteps;
+
+            const weightGrams = weightResp?.totalAverage?.weight;
+            const weightKg =
+              weightGrams && weightGrams > 20_000 ? Math.round((weightGrams / 1000) * 10) / 10 : null;
+
+            const bbWake =
+              asNullableNumber(summaryResp?.bodyBatteryAtWakeTime) ??
+              asNullableNumber(bbDay?.bodyBatteryAtWakeTime) ??
+              asNullableNumber(dto.bodyBatteryAtWake) ??
+              null;
+            const bbHigh =
+              asNullableNumber(summaryResp?.bodyBatteryHighestValue) ??
+              asNullableNumber(bbDay?.highestValue) ??
+              null;
+            const bbLow =
+              asNullableNumber(summaryResp?.bodyBatteryLowestValue) ??
+              asNullableNumber(bbDay?.lowestValue) ??
+              null;
+            const bbCharged =
+              asNullableNumber(bbDay?.charged) ??
+              asNullableNumber(summaryResp?.bodyBatteryChargedValue) ??
+              asNullableNumber(dto.bodyBatteryChange) ??
+              null;
+            const bbDrained =
+              asNullableNumber(bbDay?.drained) ??
+              asNullableNumber(summaryResp?.bodyBatteryDrainedValue) ??
+              null;
+
+            const skinTemp =
+              asNullableNumber(dto.avgSkinTempDeviationC) ??
+              asNullableNumber(dto.skinTempDeviationC) ??
+              asNullableNumber(sleepResp?.avgSkinTempDeviationC) ??
+              null;
+
+            const metric: DailyGarminMetrics = {
+              date: d,
+              syncedAt: new Date().toISOString(),
+              dataQuality: {
+                validNight,
+                sleepHours: tstMin !== null ? Math.round((tstMin / 60) * 10) / 10 : null,
+                hrvCoveragePct: hrvMs !== null ? 90 : 0,
+                baselineExcluded: !validNight,
+                exclusionReason: !validNight ? '未配戴或有效睡眠不足 3 小時' : undefined,
+              },
+              hrvNightMs: hrvMs,
+              restingHr: rhr,
+              sleep: {
+                totalMinutes: tstMin,
+                deepMinutes: dto.deepSleepSeconds ? Math.round(Number(dto.deepSleepSeconds) / 60) : null,
+                remMinutes: dto.remSleepSeconds ? Math.round(Number(dto.remSleepSeconds) / 60) : null,
+                lightMinutes: dto.lightSleepSeconds ? Math.round(Number(dto.lightSleepSeconds) / 60) : null,
+                awakeMinutes: dto.awakeSleepSeconds ? Math.round(Number(dto.awakeSleepSeconds) / 60) : null,
+                score:
+                  (dto.sleepScores as { overall?: { value?: number } } | undefined)?.overall?.value ?? null,
+                bedtimeMinFromMidnight: timing.bedtimeMinFromMidnight,
+                waketimeMinFromMidnight: timing.waketimeMinFromMidnight,
+                midSleepMinFromMidnight: timing.midSleepMinFromMidnight,
+              },
+              stress: {
+                avg:
+                  asNullableNumber(summaryResp?.averageStressLevel) ??
+                  asNullableNumber(stressResp?.overallStressLevel) ??
+                  asNullableNumber(dto.averageStressLevel),
+                nightAvg: asNullableNumber(dto.avgSleepStress),
+                highMinutes:
+                  secondsToNullableMinutes(summaryResp?.highStressDuration) ??
+                  secondsToNullableMinutes(stressResp?.highStressDuration),
+                restMinutes:
+                  secondsToNullableMinutes(summaryResp?.restStressDuration) ??
+                  secondsToNullableMinutes(stressResp?.restStressDuration),
+              },
+              bodyBattery: {
+                wake: bbWake,
+                high: bbHigh,
+                low: bbLow,
+                charged: bbCharged,
+                drained: bbDrained,
+              },
+              respirationNightBrpm: asNullableNumber(dto.averageRespirationValue),
+              skinTempDeviationC: skinTemp,
+              spo2NightAvg: asNullableNumber(dto.averageSpO2Value),
+              steps: {
+                total: totalSteps,
+                workoutSteps,
+                neatSteps: Math.max(0, totalSteps - workoutSteps),
+              },
+              weightKg,
+              workouts: dayWorkouts,
+            };
+            return metric;
+          })
+        );
+        out.push(...batchResults);
       }
     }
 
-    return out;
+    return { metrics: out, rawByDate, endpointErrors };
+  }
+
+  async fetchRange(startIso: string, endIso: string): Promise<DailyGarminMetrics[]> {
+    const res = await this.fetchRangeDetailed(startIso, endIso);
+    return res.metrics;
   }
 }

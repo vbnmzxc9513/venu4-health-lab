@@ -1,4 +1,5 @@
 import type { DailyVaultRecord } from '../types.js';
+import { isEffectiveValidNight } from '../merge.js';
 import { mean, sampleSd } from './hrv.js';
 
 export interface SleepAnalyticsSummary {
@@ -66,7 +67,7 @@ export function computeSleepAnalytics(
 
   for (const rec of last14) {
     const s = rec.garmin.sleep;
-    if (rec.garmin.dataQuality.validNight && s.totalMinutes !== null && s.totalMinutes > 0) {
+    if (isEffectiveValidNight(rec) && s.totalMinutes !== null && s.totalMinutes > 0) {
       tstList.push(s.totalMinutes);
       if (s.midSleepMinFromMidnight !== null) {
         midSleeps.push(s.midSleepMinFromMidnight);
@@ -89,7 +90,7 @@ export function computeSleepAnalytics(
   }
 
   const debt = computeAsymmetricSleepDebt(
-    last14.map((r) => (r.garmin.dataQuality.validNight ? r.garmin.sleep.totalMinutes : null)),
+    last14.map((r) => (isEffectiveValidNight(r) ? r.garmin.sleep.totalMinutes : null)),
     targetMinutes
   );
 

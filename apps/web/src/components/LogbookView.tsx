@@ -1,29 +1,45 @@
 import { useState } from 'react';
-import type { HealthEvent, PhysiologyProfile } from '@venu4/shared';
+import {
+  getTodayInTimezone,
+  isEffectiveBaselineExcluded,
+  isEffectiveValidNight,
+  type HealthEvent,
+  type PhysiologyProfile,
+} from '@venu4/shared';
 import {
   clearServerConfig,
+  fetchIssuedOAuthTokens,
+  flushDriveSyncQueue,
   getServerConfig,
+  ingestHealthConnectRecords,
+  revokeIssuedOAuthToken,
+  runChunkedBackfill,
   runGarminDiagnose,
   saveServerConfig,
   testServerConnection,
   type DashboardBundle,
   type GarminDiagnoseReport,
+  type IssuedOAuthTokenSummary,
   type ServerHealthStatus,
 } from '../api';
+import {
+  getHealthConnectStatus,
+  syncFromNativeHealthConnect,
+} from '../native/healthConnect';
 
 interface Props {
   bundle: DashboardBundle;
-  onUpdateProfile: (patch: Partial<PhysiologyProfile>) => void;
-  onTriggerBackfill: () => void;
+  onUpdateProfile: (patch: Partial<PhysiologyProfile>) => Promise<void>;
   onServerReconnected: () => void;
-  onLogHealthEvent: (event: Omit<HealthEvent, 'id' | 'updatedAt' | 'writtenBy'>) => void;
+  onLogHealthEvent: (event: Omit<HealthEvent, 'id' | 'updatedAt' | 'writtenBy'>) => Promise<void>;
   onRetroSaveCheckin: (params: {
     morningDate: string;
     hooper: { sleep: number; stress: number; fatigue: number; doms: number };
     behaviorDate: string;
     tags: string[];
-  }) => void;
-  onMarkUnworn: (date: string) => void;
+    expectedVersion?: number;
+  }) => Promise<void>;
+  onMarkUnworn: (date: string) => Promise<void>;
 }
 
 function prevIsoDate(iso: string): string {
@@ -35,13 +51,14 @@ function prevIsoDate(iso: string): string {
 export function LogbookView({
   bundle,
   onUpdateProfile,
-  onTriggerBackfill,
   onServerReconnected,
   onLogHealthEvent,
   onRetroSaveCheckin,
   onMarkUnworn,
 }: Props) {
-  const latestDate = bundle.records[bundle.records.length - 1]?.date ?? '2026-12-12';
+  const latestDate =
+    bundle.records[bundle.records.length - 1]?.date ??
+    getTodayInTimezone(bundle.profile.timezone);
   const [viewYear, setViewYear] = useState(Number(latestDate.slice(0, 4)));
   const [viewMonth, setViewMonth] = useState(Number(latestDate.slice(5, 7))); // 1..12
   const [selectedDate, setSelectedDate] = useState(latestDate);
@@ -51,7 +68,7 @@ export function LogbookView({
   const [retroHooper, setRetroHooper] = useState({ sleep: 3, stress: 3, fatigue: 3, doms: 3 });
   const [retroTags, setRetroTags] = useState<string[]>([]);
 
-  // In-App Server Connection Setup (for Android APK / PWA!)
+  // In-App Server Connection Setup (for Android APK / PWA — zero build-time secret embedding!)
   const initCfg = getServerConfig();
   const [serverUrl, setServerUrl] = useState(initCfg.baseUrl);
   const [serverToken, setServerToken] = useState(initCfg.accessToken);
@@ -59,6 +76,32 @@ export function LogbookView({
   const [testingConn, setTestingConn] = useState(false);
   const [diagReport, setDiagReport] = useState<GarminDiagnoseReport | null>(null);
   const [diagnosing, setDiagnosing] = useState(false);
+
+  // 7-Day Chunked Backfill Progress
+  const [backfillState, setBackfillState] = useState<{
+    running: boolean;
+    doneChunks: number;
+    totalChunks: number;
+    rangeLabel: string;
+    resultMsg?: string;
+    error?: string;
+  }>({ running: false, doneChunks: 0, totalChunks: 0, rangeLabel: '' });
+
+  // Drive Flush Queue
+  const [flushingDrive, setFlushingDrive] = useState(false);
+  const [flushMsg, setFlushMsg] = useState<string | null>(null);
+
+  // Android Health Connect Bridge & Manual Smart Scale Quick Push
+  const hcInfo = getHealthConnectStatus();
+  const [hcSyncMsg, setHcSyncMsg] = useState<string | null>(null);
+  const [hcWeight, setHcWeight] = useState('');
+  const [hcBodyFat, setHcBodyFat] = useState('');
+  const [hcBusy, setHcBusy] = useState(false);
+
+  // Issued OAuth Tokens Management
+  const [oauthTokens, setOauthTokens] = useState<IssuedOAuthTokenSummary[] | null>(null);
+  const [oauthErr, setOauthErr] = useState<string | null>(null);
+  const [loadingTokens, setLoadingTokens] = useState(false);
 
   // Health Event Marker Form
   const [heType, setHeType] = useState<HealthEvent['eventType']>('illness');
@@ -73,6 +116,7 @@ export function LogbookView({
   const [lthr, setLthr] = useState(bundle.profile.lthr);
   const [sleepHours, setSleepHours] = useState(bundle.profile.sleepTargetMinutes / 60);
   const [bodyPhase, setBodyPhase] = useState(bundle.profile.bodyGoalPhase);
+  const [timezone, setTimezone] = useState(bundle.profile.timezone || 'Asia/Taipei');
   const [keyExpiry, setKeyExpiry] = useState(bundle.profile.garminKeyExpiresAt ?? '');
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -98,14 +142,13 @@ export function LogbookView({
   const selectedHrv = hrvByDate.get(selectedDate);
 
   const openRetroEditor = () => {
-    if (!selectedRec) return;
     setRetroHooper({
-      sleep: selectedRec.hooper?.sleep ?? 3,
-      stress: selectedRec.hooper?.stress ?? 3,
-      fatigue: selectedRec.hooper?.fatigue ?? 3,
-      doms: selectedRec.hooper?.doms ?? 3,
+      sleep: selectedRec?.hooper?.sleep ?? 3,
+      stress: selectedRec?.hooper?.stress ?? 3,
+      fatigue: selectedRec?.hooper?.fatigue ?? 3,
+      doms: selectedRec?.hooper?.doms ?? 3,
     });
-    setRetroTags(selectedRec.behaviors.map((b) => b.tag));
+    setRetroTags(selectedRec?.behaviors.map((b) => b.tag) ?? []);
     setRetroOpen(true);
   };
 
@@ -113,10 +156,10 @@ export function LogbookView({
     const rec = recByDate.get(date);
     const h = hrvByDate.get(date);
     if (!rec) return null;
-    if (!rec.garmin.dataQuality.validNight || h?.quadrant === 'missing_data') {
+    if (!isEffectiveValidNight(rec) || h?.quadrant === 'missing_data') {
       return { sym: '○', cls: 'text-[var(--muted)]' };
     }
-    if (rec.garmin.dataQuality.baselineExcluded) {
+    if (isEffectiveBaselineExcluded(rec)) {
       return { sym: '✕', cls: 'text-[var(--muted)]' };
     }
     if (h?.quadrant === 'q3a_parasympathetic_nfor') {
@@ -154,6 +197,112 @@ export function LogbookView({
     setConnStatus(null);
     setDiagReport(null);
     onServerReconnected();
+  };
+
+  const handleChunkedBackfill = async (days: number) => {
+    setBackfillState({ running: true, doneChunks: 0, totalChunks: Math.ceil(days / 7), rangeLabel: '準備中...' });
+    try {
+      const res = await runChunkedBackfill(days, bundle.profile.timezone, (info) => {
+        setBackfillState((prev) => ({ ...prev, ...info }));
+      });
+      setBackfillState((prev) => ({
+        ...prev,
+        running: false,
+        resultMsg: `完成 ${res.chunksCompleted} 段同步，共更新 ${res.totalUpdated} 天並已備份至 Google Drive`,
+      }));
+      onServerReconnected();
+    } catch (err) {
+      setBackfillState((prev) => ({
+        ...prev,
+        running: false,
+        error: err instanceof Error ? err.message : '分段同步失敗',
+      }));
+    }
+  };
+
+  const handleFlushDrive = async () => {
+    setFlushingDrive(true);
+    setFlushMsg(null);
+    try {
+      const res = await flushDriveSyncQueue();
+      if (res.localDemo) {
+        setFlushMsg('目前為示範模式，無待推送佇列');
+      } else {
+        setFlushMsg(
+          res.data.error
+            ? `補推失敗：${res.data.error}`
+            : `已補推 ${res.data.flushed} 筆分區至 Google Drive（剩餘 ${res.data.remaining}）`
+        );
+        onServerReconnected();
+      }
+    } catch (err) {
+      setFlushMsg(err instanceof Error ? err.message : '補推失敗');
+    } finally {
+      setFlushingDrive(false);
+    }
+  };
+
+  const handleNativeHcSync = async () => {
+    setHcBusy(true);
+    setHcSyncMsg(null);
+    try {
+      const res = await syncFromNativeHealthConnect(7);
+      setHcSyncMsg(res.message);
+      if (res.synced && res.count > 0) onServerReconnected();
+    } catch (err) {
+      setHcSyncMsg(err instanceof Error ? err.message : 'Health Connect 同步失敗');
+    } finally {
+      setHcBusy(false);
+    }
+  };
+
+  const handleManualHcPush = async () => {
+    const w = hcWeight.trim() ? Number(hcWeight) : undefined;
+    const bf = hcBodyFat.trim() ? Number(hcBodyFat) : undefined;
+    if (!w && !bf) {
+      setHcSyncMsg('請先填入體重或體脂數值');
+      return;
+    }
+    setHcBusy(true);
+    setHcSyncMsg(null);
+    try {
+      const today = getTodayInTimezone(bundle.profile.timezone);
+      const res = await ingestHealthConnectRecords([{ date: today, weightKg: w, bodyFatPct: bf }]);
+      setHcSyncMsg(
+        res.localDemo
+          ? '示範模式已模擬接收（連上 Worker 後將寫入 Google Drive 並與 Garmin 合併）'
+          : `已寫入 ${today} Health Connect 體態數據並合併至主資料庫`
+      );
+      setHcWeight('');
+      setHcBodyFat('');
+      if (!res.localDemo) onServerReconnected();
+    } catch (err) {
+      setHcSyncMsg(err instanceof Error ? err.message : '匯入失敗');
+    } finally {
+      setHcBusy(false);
+    }
+  };
+
+  const handleLoadOAuthTokens = async () => {
+    setLoadingTokens(true);
+    setOauthErr(null);
+    try {
+      const list = await fetchIssuedOAuthTokens();
+      setOauthTokens(list);
+    } catch (err) {
+      setOauthErr(err instanceof Error ? err.message : '無法讀取已授權 Agent 清單');
+    } finally {
+      setLoadingTokens(false);
+    }
+  };
+
+  const handleRevokeToken = async (tokenId: string) => {
+    try {
+      await revokeIssuedOAuthToken(tokenId);
+      setOauthTokens((prev) => (prev ? prev.filter((t) => t.tokenId !== tokenId) : prev));
+    } catch (err) {
+      setOauthErr(err instanceof Error ? err.message : '撤銷失敗');
+    }
   };
 
   return (
@@ -212,12 +361,18 @@ export function LogbookView({
               const active = iso === selectedDate;
               if (!meta) {
                 return (
-                  <div
+                  <button
                     key={iso}
-                    className="p-2 rounded-lg text-center text-xs text-[var(--muted)] opacity-35 min-h-[46px] flex items-center justify-center tabular-nums"
+                    type="button"
+                    onClick={() => setSelectedDate(iso)}
+                    className={`p-2 rounded-lg text-center text-xs min-h-[46px] flex items-center justify-center tabular-nums cursor-pointer ${
+                      active
+                        ? 'border border-[var(--primary)] bg-[var(--secondary)] font-semibold'
+                        : 'text-[var(--muted)] opacity-45'
+                    }`}
                   >
                     {day}
-                  </div>
+                  </button>
                 );
               }
               return (
@@ -241,24 +396,31 @@ export function LogbookView({
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold tabular-nums">{selectedDate} 完整快照</h3>
-              {selectedRec?.garmin.dataQuality.baselineExcluded && (
-                <span className="px-2 py-0.5 rounded bg-[var(--secondary)] text-[var(--secondary-fg)]">已排除基線</span>
-              )}
+              <div className="flex items-center gap-1">
+                {selectedRec?.sources && selectedRec.sources.length > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] text-[var(--muted)]">
+                    {selectedRec.sources.join(' + ')}
+                  </span>
+                )}
+                {selectedRec && isEffectiveBaselineExcluded(selectedRec) && (
+                  <span className="px-2 py-0.5 rounded bg-[var(--secondary)] text-[var(--secondary-fg)]">已排除基線</span>
+                )}
+              </div>
             </div>
             {selectedRec && selectedHrv ? (
               <div className="grid grid-cols-2 gap-2">
                 <div className="p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
                   <div className="text-[var(--muted)]">夜間 HRV / RHR</div>
                   <div className="text-sm font-bold tabular-nums mt-0.5">
-                    {selectedRec.garmin.hrvNightMs && selectedRec.garmin.dataQuality.validNight
+                    {selectedRec.garmin.hrvNightMs && isEffectiveValidNight(selectedRec)
                       ? `${selectedRec.garmin.hrvNightMs} ms / ${selectedRec.garmin.restingHr} bpm`
-                      : '未戴錶'}
+                      : '未戴錶 / 排除'}
                   </div>
                 </div>
                 <div className="p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
                   <div className="text-[var(--muted)]">睡眠 / Hooper</div>
                   <div className="text-sm font-bold tabular-nums mt-0.5">
-                    {selectedRec.garmin.sleep.totalMinutes && selectedRec.garmin.dataQuality.validNight
+                    {selectedRec.garmin.sleep.totalMinutes && isEffectiveValidNight(selectedRec)
                       ? `${Math.floor(selectedRec.garmin.sleep.totalMinutes / 60)}h ${selectedRec.garmin.sleep.totalMinutes % 60}m`
                       : '—'}{' '}
                     · {selectedRec.hooper?.total ?? '—'}/28
@@ -271,9 +433,10 @@ export function LogbookView({
                   </div>
                 </div>
                 <div className="p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
-                  <div className="text-[var(--muted)]">體重 / 腰圍</div>
+                  <div className="text-[var(--muted)]">體重 / 腰圍 / 體脂</div>
                   <div className="text-sm font-bold tabular-nums mt-0.5">
                     {selectedRec.garmin.weightKg ?? '—'} kg · {selectedRec.bodyPulse?.waistCm ?? '—'} cm
+                    {selectedRec.bodyPulse?.bodyFatPct ? ` · ${selectedRec.bodyPulse.bodyFatPct}%` : ''}
                   </div>
                 </div>
                 <div className="col-span-2 p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
@@ -285,40 +448,38 @@ export function LogbookView({
                 </div>
               </div>
             ) : (
-              <p className="text-[var(--muted)]">此日期尚無同步紀錄</p>
+              <p className="text-[var(--muted)]">此日期尚未同步 Garmin 數據，但你仍可直接預先補記當日 Hooper 與行為標籤。</p>
             )}
           </div>
 
-          {selectedRec && (
-            <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--border)]">
+          <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--border)]">
+            <button
+              type="button"
+              onClick={openRetroEditor}
+              className="flex-1 py-2 px-3 rounded-lg bg-[var(--secondary)] text-[var(--secondary-fg)] font-medium cursor-pointer"
+            >
+              補記／編輯當日 Hooper 與標籤
+            </button>
+            {selectedRec && isEffectiveValidNight(selectedRec) && (
               <button
                 type="button"
-                onClick={openRetroEditor}
-                className="flex-1 py-2 px-3 rounded-lg bg-[var(--secondary)] text-[var(--secondary-fg)] font-medium cursor-pointer"
+                onClick={() => onMarkUnworn(selectedDate)}
+                className="py-2 px-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] cursor-pointer"
               >
-                補記／編輯當日 Hooper 與標籤
+                標記未戴錶
               </button>
-              {selectedRec.garmin.dataQuality.validNight && (
-                <button
-                  type="button"
-                  onClick={() => onMarkUnworn(selectedDate)}
-                  className="py-2 px-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] cursor-pointer"
-                >
-                  標記未戴錶
-                </button>
-              )}
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Row 2: In-App Server Connection Setup (APK Ready!) + Health Event Marker */}
+      {/* Row 2: In-App Server Connection Setup (Zero Embedded Secrets!) + Health Event Marker */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
         <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
           <div>
-            <h3 className="text-sm font-semibold">伺服器連線設定（APK / PWA 內建）</h3>
+            <h3 className="text-sm font-semibold">伺服器連線設定（零內嵌金鑰 · 換機同步）</h3>
             <p className="text-[var(--muted)] mt-0.5">
-              直接在此輸入你部署好的 Cloudflare Worker 網址與 Access Token（存於本機），免重新編譯 APK 即可連上真實 Garmin 與 Google Drive。
+              輸入 Cloudflare Worker 網址與個人 Access Token（僅存於本機裝置），即可透過單寫者協調器安全雙向同步你的 Google Drive 健康資料庫。
             </p>
           </div>
           <label className="block space-y-1">
@@ -349,13 +510,14 @@ export function LogbookView({
             >
               <div>
                 {connStatus.ok
-                  ? `✓ 連線成功 · Garmin: ${connStatus.garminConfigured ? '已設定' : '未設定'} · Drive: ${connStatus.driveConfigured ? '已設定' : '未設定'}`
+                  ? `✓ 連線成功 (v${connStatus.version ?? '0.4'}) · Garmin: ${connStatus.garminConfigured ? '已設定' : '未設定'} · Drive: ${connStatus.driveConfigured ? '已設定' : '未設定'}`
                   : `✕ 連線失敗：${connStatus.error}`}
               </div>
               {connStatus.ok && (
                 <div className="text-[var(--muted)]">
-                  KV 快取：{connStatus.kvConfigured ? '已綁定持久儲存' : '記憶體暫存'} · OAuth 2.0 DCR：
-                  {connStatus.oauthEnabled ? '已啟用' : '開發模式'}
+                  單寫者 DO：{connStatus.coordinatorBound ? '已啟用' : '直連模式'} · KV 快取：
+                  {connStatus.kvConfigured ? '持久儲存' : '暫存'} · OAuth 2.0 DCR：
+                  {connStatus.oauthEnabled ? '已加固' : '未設定'}
                 </div>
               )}
             </div>
@@ -389,7 +551,7 @@ export function LogbookView({
               onClick={handleResetServer}
               className="px-3 py-2 rounded-lg text-[var(--muted)] cursor-pointer"
             >
-              重設示範模式
+              切換示範模式
             </button>
           </div>
           {diagReport && (
@@ -428,12 +590,12 @@ export function LogbookView({
           )}
         </div>
 
-        {/* Health Event Marker (Baseline Protection) */}
+        {/* Health Event Marker (Decoupled dayFlags Baseline Protection) */}
         <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
           <div>
-            <h3 className="text-sm font-semibold">標記健康事件（保護 60 天 SWC 基線）</h3>
+            <h3 className="text-sm font-semibold">標記健康事件（獨立旗標保護 60d SWC 基線）</h3>
             <p className="text-[var(--muted)] mt-0.5">
-              生病、受傷或跨時區出差期間請標記排除，避免異常低 HRV 拉垮個人 60 天基準帶。
+              事件排除寫入與 Garmin 原始數據完全解耦的 <code>dayFlags</code>，即使每日 Cron 重同步也絕不會被洗掉。
             </p>
           </div>
           <div className="grid grid-cols-3 gap-2">
@@ -484,8 +646,8 @@ export function LogbookView({
             </label>
             <button
               type="button"
-              onClick={() => {
-                onLogHealthEvent({
+              onClick={async () => {
+                await onLogHealthEvent({
                   eventType: heType,
                   startDate: heStart,
                   endDate: heEnd,
@@ -513,10 +675,126 @@ export function LogbookView({
         </div>
       </div>
 
-      {/* Row 3: Physiology Calibration & Backfill */}
+      {/* Row 3: 7-Day Chunked Backfill + Google Drive Sync Status & Android Health Connect */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
         <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
-          <h3 className="text-sm font-semibold">個人生理校準（%LTHR 區間與體態目標）</h3>
+          <h3 className="text-sm font-semibold">Garmin 7 天分段補抓 &amp; Google Drive 同步健康度</h3>
+          <div className="p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-1 text-[var(--muted)]">
+            <div>最後 Garmin 同步：{bundle.syncStatus?.lastGarminSyncAt?.slice(0, 16).replace('T', ' ') ?? '尚未紀錄'}</div>
+            <div>最後 Google Drive 備份：{bundle.syncStatus?.lastDriveSyncAt?.slice(0, 16).replace('T', ' ') ?? '尚未紀錄'}</div>
+            {bundle.syncStatus?.lastGarminError && (
+              <div className="text-[var(--warning)]">⚠ Garmin 告警：{bundle.syncStatus.lastGarminError}</div>
+            )}
+            {bundle.syncStatus?.lastDriveError && (
+              <div className="text-[var(--error)]">
+                ⚠ Drive 同步佇列待補推（{bundle.syncStatus.pendingDriveSyncCount ?? 1} 筆）：{bundle.syncStatus.lastDriveError}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            {[7, 30, 90].map((d) => (
+              <button
+                key={d}
+                type="button"
+                disabled={backfillState.running}
+                onClick={() => handleChunkedBackfill(d)}
+                className="px-3 py-2 rounded-lg bg-[var(--secondary)] text-[var(--secondary-fg)] font-medium cursor-pointer"
+              >
+                分段補抓 {d} 天
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={flushingDrive}
+              onClick={handleFlushDrive}
+              className="px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] cursor-pointer"
+            >
+              {flushingDrive ? '補推中...' : '立即補推 Drive'}
+            </button>
+          </div>
+
+          {backfillState.running && (
+            <div className="space-y-1">
+              <div className="flex justify-between text-[var(--muted)]">
+                <span>同步中：{backfillState.rangeLabel}</span>
+                <span className="font-mono">
+                  {backfillState.doneChunks}/{backfillState.totalChunks} 段
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-[var(--bg)] overflow-hidden border border-[var(--border)]">
+                <div
+                  className="h-full bg-[var(--primary)] transition-all"
+                  style={{
+                    width: `${Math.round((backfillState.doneChunks / Math.max(1, backfillState.totalChunks)) * 100)}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+          {backfillState.resultMsg && <div className="text-[var(--success)]">✓ {backfillState.resultMsg}</div>}
+          {backfillState.error && <div className="text-[var(--error)]">✕ {backfillState.error}</div>}
+          {flushMsg && <div className="text-[var(--muted)]">{flushMsg}</div>}
+        </div>
+
+        {/* Android Health Connect Multi-Source Ingestion Card */}
+        <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+          <div>
+            <h3 className="text-sm font-semibold">Android Health Connect 多來源匯流（體重計／第三方運動）</h3>
+            <p className="text-[var(--muted)] mt-0.5 leading-relaxed">{hcInfo.statusMessage}</p>
+          </div>
+          {bundle.syncStatus?.lastHealthConnectSyncAt && (
+            <div className="text-[var(--muted)]">
+              最後 Health Connect 匯入：{bundle.syncStatus.lastHealthConnectSyncAt.slice(0, 16).replace('T', ' ')}
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={hcBusy || !hcInfo.pluginDetected}
+              onClick={handleNativeHcSync}
+              className="px-3.5 py-2 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] font-medium cursor-pointer disabled:opacity-50"
+            >
+              {hcBusy ? '同步中...' : '從 Android Health Connect 同步 7 天'}
+            </button>
+          </div>
+          <div className="pt-2 border-t border-[var(--border)] space-y-2">
+            <div className="text-[var(--muted)]">快速測試多來源匯流（模擬藍牙體重計經 Health Connect 上傳）：</div>
+            <div className="grid grid-cols-3 gap-2">
+              <input
+                type="number"
+                step="0.1"
+                placeholder="體重 kg"
+                value={hcWeight}
+                onChange={(e) => setHcWeight(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)]"
+              />
+              <input
+                type="number"
+                step="0.1"
+                placeholder="體脂 %"
+                value={hcBodyFat}
+                onChange={(e) => setHcBodyFat(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)]"
+              />
+              <button
+                type="button"
+                disabled={hcBusy}
+                onClick={handleManualHcPush}
+                className="px-3 py-1.5 rounded-lg bg-[var(--secondary)] text-[var(--secondary-fg)] font-medium cursor-pointer"
+              >
+                寫入並合併
+              </button>
+            </div>
+          </div>
+          {hcSyncMsg && <div className="text-[var(--primary)]">{hcSyncMsg}</div>}
+        </div>
+      </div>
+
+      {/* Row 4: Physiology Calibration + OAuth Connected Agent Token Management */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+        <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+          <h3 className="text-sm font-semibold">個人生理校準（%LTHR、時區與體態目標）</h3>
           <div className="grid grid-cols-3 gap-2">
             <label className="space-y-1">
               <span className="text-[var(--muted)]">HRmax</span>
@@ -547,38 +825,52 @@ export function LogbookView({
               />
             </label>
           </div>
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             <label className="space-y-1">
               <span className="text-[var(--muted)]">體態階段</span>
               <select
                 value={bodyPhase}
                 onChange={(e) => setBodyPhase(e.target.value as PhysiologyProfile['bodyGoalPhase'])}
-                className="w-full px-2.5 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)]"
+                className="w-full px-2 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)]"
               >
-                <option value="cut">減脂期 (Cut)</option>
-                <option value="maintain">維持期 (Maintain)</option>
-                <option value="bulk">增肌期 (Bulk)</option>
+                <option value="cut">減脂 (Cut)</option>
+                <option value="maintain">維持 (Maintain)</option>
+                <option value="bulk">增肌 (Bulk)</option>
               </select>
             </label>
             <label className="space-y-1">
-              <span className="text-[var(--muted)]">Garmin Key 到期日</span>
+              <span className="text-[var(--muted)]">本地時區</span>
+              <select
+                value={timezone}
+                onChange={(e) => setTimezone(e.target.value)}
+                className="w-full px-2 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)]"
+              >
+                <option value="Asia/Taipei">Asia/Taipei (UTC+8)</option>
+                <option value="Asia/Tokyo">Asia/Tokyo (UTC+9)</option>
+                <option value="America/Los_Angeles">America/Los_Angeles</option>
+                <option value="UTC">UTC</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-[var(--muted)]">Garmin Key 到期</span>
               <input
                 type="date"
                 value={keyExpiry}
                 onChange={(e) => setKeyExpiry(e.target.value)}
-                className="w-full px-2.5 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)]"
+                className="w-full px-2 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)]"
               />
             </label>
           </div>
           <button
             type="button"
-            onClick={() => {
-              onUpdateProfile({
+            onClick={async () => {
+              await onUpdateProfile({
                 hrMax,
                 lthr,
                 sleepTargetMinutes: Math.round(sleepHours * 60),
                 bodyGoalPhase: bodyPhase,
-                garminKeyExpiresAt: keyExpiry || undefined,
+                timezone,
+                garminKeyExpiresAt: keyExpiry || '',
               });
               setSavedNotice(true);
               setTimeout(() => setSavedNotice(false), 1500);
@@ -590,19 +882,50 @@ export function LogbookView({
         </div>
 
         <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
-          <h3 className="text-sm font-semibold">Garmin 分段補抓 &amp; 安全鎖定</h3>
-          <ul className="space-y-1.5 text-[var(--muted)]">
-            <li>✓ Garmin 原始生理數據嚴格唯讀鎖定</li>
-            <li>✓ 零刪除工具（Zero Delete Tools），寫入皆含 Audit Trail 與 Undo</li>
-            <li>✓ 歷史補抓自動遵守 Garmin 28d/31d 分段上限</li>
-          </ul>
-          <button
-            type="button"
-            onClick={onTriggerBackfill}
-            className="px-3.5 py-2 rounded-lg bg-[var(--secondary)] text-[var(--secondary-fg)] font-medium cursor-pointer"
-          >
-            執行 90 天歷史分段補抓 (Backfill)
-          </button>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold">已授權 AI Agent Token 管理（撤銷／輪替）</h3>
+            <button
+              type="button"
+              disabled={loadingTokens}
+              onClick={handleLoadOAuthTokens}
+              className="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] cursor-pointer"
+            >
+              {loadingTokens ? '載入中...' : '查詢已授權 Agent'}
+            </button>
+          </div>
+          <p className="text-[var(--muted)]">
+            所有 OAuth 2.0 核發之存取憑證皆以 SHA-256 雜湊儲存並支援 90 天自動 Refresh 輪替；你可隨時一鍵撤銷任一 Agent 權限。
+          </p>
+          {oauthErr && <div className="text-[var(--error)]">✕ {oauthErr}</div>}
+          {oauthTokens && oauthTokens.length === 0 && (
+            <div className="text-[var(--muted)]">目前尚無透過 OAuth 2.0 DCR 綁定的外部 AI Agent。</div>
+          )}
+          {oauthTokens && oauthTokens.length > 0 && (
+            <div className="space-y-1.5">
+              {oauthTokens.map((t) => (
+                <div
+                  key={t.tokenId}
+                  className="p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">
+                      {t.clientName} ({t.inferredAgent})
+                    </div>
+                    <div className="text-[var(--muted)]">
+                      核發：{t.issuedAt.slice(0, 10)} · 權限：{t.scopes.join(', ')}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleRevokeToken(t.tokenId)}
+                    className="px-2.5 py-1 rounded border border-[var(--error)] text-[var(--error)] cursor-pointer shrink-0"
+                  >
+                    撤銷
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -686,12 +1009,13 @@ export function LogbookView({
             <div className="flex justify-end pt-2">
               <button
                 type="button"
-                onClick={() => {
-                  onRetroSaveCheckin({
+                onClick={async () => {
+                  await onRetroSaveCheckin({
                     morningDate: selectedDate,
                     hooper: retroHooper,
                     behaviorDate: prevIsoDate(selectedDate),
                     tags: retroTags,
+                    expectedVersion: selectedRec?.hooper?.version,
                   });
                   setRetroOpen(false);
                 }}

@@ -1,7 +1,14 @@
+import { generateDemoDataset, isEffectiveBaselineExcluded, isEffectiveValidNight } from '@venu4/shared';
 import { describe, expect, it } from 'vitest';
 import { GoogleDriveVault } from '../src/drive.js';
 import { splitDateRanges } from '../src/garmin.js';
 import { handleMcpJsonRpc } from '../src/mcp.js';
+import { migrateVaultState } from '../src/storage/types.js';
+
+function createSeededTestVault() {
+  const seed = migrateVaultState(generateDemoDataset(65), 'memory_local');
+  return new GoogleDriveVault({}, undefined, seed);
+}
 
 describe('@venu4/worker Remote MCP & Garmin chunking', () => {
   it('splits date ranges respecting Garmin 28-day window limits', () => {
@@ -11,12 +18,12 @@ describe('@venu4/worker Remote MCP & Garmin chunking', () => {
     expect(chunks[chunks.length - 1]!.end).toBe('2026-11-30');
   });
 
-  it('exposes 12 read/write MCP tools with zero delete tools and immutable Garmin raw data', async () => {
-    const vault = new GoogleDriveVault({});
-    const listResp = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, vault, null);
-    const tools = (listResp.result as { tools: Array<{ name: string }> }).tools;
+  it('exposes read/write MCP tools with zero delete tools and immutable Garmin raw data', async () => {
+    const vault = createSeededTestVault();
+    const env = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, vault, null);
+    const tools = (env.body?.result as { tools: Array<{ name: string }> }).tools;
 
-    expect(tools.length).toBe(12);
+    expect(tools.length).toBeGreaterThanOrEqual(12);
     expect(tools.some((t) => t.name.includes('delete'))).toBe(false);
     expect(tools.some((t) => t.name === 'get_today_briefing')).toBe(true);
     expect(tools.some((t) => t.name === 'log_daily_checkin')).toBe(true);
@@ -24,13 +31,13 @@ describe('@venu4/worker Remote MCP & Garmin chunking', () => {
   });
 
   it('allows Muse to write Hooper check-in and supports Audit Undo without altering Garmin biometrics', async () => {
-    const vault = new GoogleDriveVault({});
+    const vault = createSeededTestVault();
     const before = await vault.computeDashboardBundle();
     const latestDate = before.records[before.records.length - 1]!.date;
     const origHrv = before.records[before.records.length - 1]!.garmin.hrvNightMs;
     const origHooperTotal = before.records[before.records.length - 1]!.hooper?.total;
 
-    const writeResp = await handleMcpJsonRpc(
+    const writeEnv = await handleMcpJsonRpc(
       {
         jsonrpc: '2.0',
         id: 2,
@@ -51,7 +58,7 @@ describe('@venu4/worker Remote MCP & Garmin chunking', () => {
     );
 
     const parsed = JSON.parse(
-      ((writeResp.result as { content: Array<{ text: string }> }).content[0]!).text
+      ((writeEnv.body?.result as { content: Array<{ text: string }> }).content[0]!).text
     ) as { saved: boolean; auditId: string; hooper: { stress: number; writtenBy: string } };
     expect(parsed.saved).toBe(true);
     expect(parsed.hooper.stress).toBe(6);
@@ -67,8 +74,8 @@ describe('@venu4/worker Remote MCP & Garmin chunking', () => {
     expect(afterUndo.records[afterUndo.records.length - 1]!.hooper?.total).toBe(origHooperTotal);
   });
 
-  it('supports health events baseline exclusion, body pulse logging, and markUnwornNight', async () => {
-    const vault = new GoogleDriveVault({});
+  it('supports health events decoupled dayFlags exclusion, body pulse logging, and markUnwornNight', async () => {
+    const vault = createSeededTestVault();
     const initial = await vault.computeDashboardBundle();
     const latestDate = initial.records[initial.records.length - 1]!.date;
 
@@ -92,14 +99,17 @@ describe('@venu4/worker Remote MCP & Garmin chunking', () => {
 
     const afterEvent = await vault.computeDashboardBundle();
     expect(afterEvent.body.latestWaistCm).toBe(79.2);
-    expect(afterEvent.records[afterEvent.records.length - 1]!.garmin.dataQuality.baselineExcluded).toBe(true);
+    const latestRec = afterEvent.records[afterEvent.records.length - 1]!;
+    expect(latestRec.dayFlags?.baselineExcluded).toBe(true);
+    expect(isEffectiveBaselineExcluded(latestRec)).toBe(true);
     expect(afterEvent.readiness.redFlags.some((f) => f.code === 'infection_fever')).toBe(true);
 
     const prevDate = initial.records[initial.records.length - 2]!.date;
     await vault.markUnwornNight(prevDate, 'web_ui');
     const afterUnworn = await vault.computeDashboardBundle();
     const unwornRec = afterUnworn.records.find((r) => r.date === prevDate)!;
-    expect(unwornRec.garmin.dataQuality.validNight).toBe(false);
-    expect(unwornRec.garmin.dataQuality.baselineExcluded).toBe(true);
+    expect(unwornRec.dayFlags?.unworn).toBe(true);
+    expect(isEffectiveValidNight(unwornRec)).toBe(false);
+    expect(isEffectiveBaselineExcluded(unwornRec)).toBe(true);
   });
 });

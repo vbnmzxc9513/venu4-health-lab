@@ -11,9 +11,19 @@ crons = ["0 0,5,14 * * *"]
 GARMIN_BASE_URL = "https://personal.connectapi.garmin.com"
 DRIVE_ROOT_FOLDER_NAME = "GarminHealthVault"
 CORS_ORIGIN = "*"
+ENVIRONMENT = "production"
 
-# Recommended: create KV namespace (`npx wrangler kv namespace create VAULT_KV`)
-# and uncomment below with your namespace ID for token caching & OAuth 2.0 DCR persistence:
+# Single-writer SQLite Durable Object for serialized writes & resilient Google Drive sync
+[[durable_objects.bindings]]
+name = "VAULT_COORDINATOR"
+class_name = "VaultCoordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VaultCoordinator"]
+
+# Required for production OAuth 2.0 DCR + token caching:
+# Run `npx wrangler kv namespace create VAULT_KV` and replace the id below before `wrangler deploy`.
 # [[kv_namespaces]]
 # binding = "VAULT_KV"
 # id = "<your-kv-namespace-id>"

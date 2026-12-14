@@ -21,15 +21,26 @@ export function AnalyticsView({ bundle, subView, onChangeSubView, onSaveBodyPuls
   const [range, setRange] = useState<14 | 30 | 90 | 180>(30);
   const [loadTrack, setLoadTrack] = useState<'srpe' | 'aerobic'>('srpe');
 
-  const latestRec = bundle.records[bundle.records.length - 1]!;
+  const latestRec = bundle.records[bundle.records.length - 1];
   const [waistInput, setWaistInput] = useState(
     bundle.body.latestWaistCm ? String(bundle.body.latestWaistCm) : ''
   );
   const [bfInput, setBfInput] = useState('');
-  const [proteinHit, setProteinHit] = useState(latestRec.bodyPulse?.proteinHit ?? true);
-  const [hydrationOk, setHydrationOk] = useState(latestRec.bodyPulse?.hydrationOk ?? true);
+  const [proteinHit, setProteinHit] = useState(latestRec?.bodyPulse?.proteinHit ?? true);
+  const [hydrationOk, setHydrationOk] = useState(latestRec?.bodyPulse?.hydrationOk ?? true);
   const [creatineActive, setCreatineActive] = useState(bundle.body.creatineActive);
   const [pulseSaved, setPulseSaved] = useState(false);
+
+  if (!latestRec || bundle.hrvSeries.length === 0 || bundle.srpeTrack.length === 0 || bundle.pmcTrack.length === 0) {
+    return (
+      <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-6 text-center space-y-2 text-xs">
+        <h2 className="text-sm font-semibold">尚無歷史趨勢資料</h2>
+        <p className="text-[var(--muted)]">
+          已連線至你的個人資料庫（未混入示範假資料）。請先執行 Garmin 分段同步或 Android Health Connect 匯入，系統即自動繪製 5 大深度分析工作台。
+        </p>
+      </div>
+    );
+  }
 
   const recSlice = bundle.records.slice(-range);
   const hrvSlice = bundle.hrvSeries.slice(-range);

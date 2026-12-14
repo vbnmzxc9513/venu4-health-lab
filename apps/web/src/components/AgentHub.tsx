@@ -33,27 +33,30 @@ export function AgentHub({ bundle, initialProtocol = 'daily', onSaveManualReview
   const [pasteSource, setPasteSource] = useState<AgentSource>('gemini');
   const [pasteText, setPasteText] = useState('');
 
-  const latestRecord = bundle.records[bundle.records.length - 1]!;
-  const latestHrv = bundle.hrvSeries[bundle.hrvSeries.length - 1]!;
-  const latestSrpe = bundle.srpeTrack[bundle.srpeTrack.length - 1]!;
-  const latestPmc = bundle.pmcTrack[bundle.pmcTrack.length - 1]!;
+  const latestRecord = bundle.records[bundle.records.length - 1];
+  const latestHrv = bundle.hrvSeries[bundle.hrvSeries.length - 1];
+  const latestSrpe = bundle.srpeTrack[bundle.srpeTrack.length - 1];
+  const latestPmc = bundle.pmcTrack[bundle.pmcTrack.length - 1];
 
-  const promptText = buildExpertPrompt({
-    protocol,
-    mode,
-    includePreviousConstraints: includePrev,
-    requestMcpWriteBack: mode === 'mcp' && writeBack,
-    latestRecord,
-    latestHrv,
-    readiness: bundle.readiness,
-    latestSrpe,
-    latestPmc,
-    zones: bundle.zones,
-    sleep: bundle.sleep,
-    body: bundle.body,
-    recentReviews: bundle.reviews,
-    activeExperiments: bundle.experiments,
-  });
+  const promptText =
+    latestRecord && latestHrv && latestSrpe && latestPmc
+      ? buildExpertPrompt({
+          protocol,
+          mode,
+          includePreviousConstraints: includePrev,
+          requestMcpWriteBack: mode === 'mcp' && writeBack,
+          latestRecord,
+          latestHrv,
+          readiness: bundle.readiness,
+          latestSrpe,
+          latestPmc,
+          zones: bundle.zones,
+          sleep: bundle.sleep,
+          body: bundle.body,
+          recentReviews: bundle.reviews,
+          activeExperiments: bundle.experiments,
+        })
+      : '目前資料庫尚無同步紀錄。請先前往「月曆與設定」完成首次 Garmin 或 Android Health Connect 同步，再產生專家分析 Prompt。';
 
   const mcpUrl = getMcpEndpointUrl();
 

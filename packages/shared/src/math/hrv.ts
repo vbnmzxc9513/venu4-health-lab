@@ -4,6 +4,7 @@ import type {
   HrvDayAnalysis,
   QuadrantCode,
 } from '../types.js';
+import { isEffectiveBaselineExcluded, isEffectiveValidNight } from '../merge.js';
 
 export function toLnRmssd(ms: number): number {
   if (ms <= 0) throw new Error('rMSSD must be positive');
@@ -103,14 +104,16 @@ export function computeHrvSeries(records: DailyVaultRecord[]): HrvDayAnalysis[] 
   for (let i = 0; i < sorted.length; i++) {
     const rec = sorted[i]!;
     const g = rec.garmin;
+    const validToday = isEffectiveValidNight(rec);
+    const excludedToday = isEffectiveBaselineExcluded(rec);
     const isValidToday =
-      g.dataQuality.validNight &&
-      !g.dataQuality.baselineExcluded &&
+      validToday &&
+      !excludedToday &&
       g.hrvNightMs !== null &&
       g.hrvNightMs > 0;
 
     const todayLn = isValidToday && g.hrvNightMs !== null ? toLnRmssd(g.hrvNightMs) : null;
-    const todayRhr = g.dataQuality.validNight ? g.restingHr : null;
+    const todayRhr = validToday ? g.restingHr : null;
 
     // 60-day historical baseline window (strictly excluding invalid nights and health-excluded days)
     const window60Start = Math.max(0, i - 59);
@@ -118,8 +121,7 @@ export function computeHrvSeries(records: DailyVaultRecord[]): HrvDayAnalysis[] 
     const validRhr60: number[] = [];
     for (let j = window60Start; j <= i; j++) {
       const r = sorted[j]!;
-      const dq = r.garmin.dataQuality;
-      if (!dq.validNight || dq.baselineExcluded) continue;
+      if (!isEffectiveValidNight(r) || isEffectiveBaselineExcluded(r)) continue;
       if (r.garmin.hrvNightMs !== null && r.garmin.hrvNightMs > 0) {
         validLn60.push(toLnRmssd(r.garmin.hrvNightMs));
       }
@@ -133,7 +135,7 @@ export function computeHrvSeries(records: DailyVaultRecord[]): HrvDayAnalysis[] 
     const validLn7: number[] = [];
     for (let j = window7Start; j <= i; j++) {
       const r = sorted[j]!;
-      if (!r.garmin.dataQuality.validNight) continue;
+      if (!isEffectiveValidNight(r)) continue;
       if (r.garmin.hrvNightMs !== null && r.garmin.hrvNightMs > 0) {
         validLn7.push(toLnRmssd(r.garmin.hrvNightMs));
       }

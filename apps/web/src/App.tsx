@@ -1,15 +1,27 @@
 import { useEffect, useState } from 'react';
-import type { AgentSource, ExpertProtocolId, HealthEvent, PhysiologyProfile } from '@venu4/shared';
+import {
+  getTodayInTimezone,
+  isEffectiveValidNight,
+  shiftIsoDate,
+  type AgentSource,
+  type ExpertProtocolId,
+  type HealthEvent,
+  type PhysiologyProfile,
+} from '@venu4/shared';
 import {
   buildLocalBundle,
+  clearServerConfig,
   fetchDashboard,
+  flushDriveSyncQueue,
+  isRemoteConfigured,
   postCheckinWithConflictHandling,
-  postRemoteIfConfigured,
+  postRemote,
   type CheckinConflictPayload,
   type DashboardBundle,
 } from './api';
 import { AgentHub } from './components/AgentHub';
 import { AnalyticsView, type AnalyticsSubView } from './components/AnalyticsView';
+import { ConflictModal } from './components/ConflictModal';
 import { LogbookView } from './components/LogbookView';
 import { QuadrantChart } from './components/QuadrantChart';
 import { Sparkline } from './components/Sparkline';
@@ -18,6 +30,8 @@ type TabId = 'today' | 'trends' | 'agent' | 'logbook';
 
 export default function App() {
   const [bundle, setBundle] = useState<DashboardBundle | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [apiError, setApiError] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>('today');
   const [trendSub, setTrendSub] = useState<AnalyticsSubView>('autonomic');
   const [labMode, setLabMode] = useState(true);
@@ -31,49 +45,90 @@ export default function App() {
   } | null>(null);
 
   // Local Hooper + Activity-bound sRPE + Joint Pain state
-  const [hooper, setHooper] = useState({ sleep: 3, stress: 5, fatigue: 4, doms: 4 });
-  const [selectedTags, setSelectedTags] = useState<string[]>(['加班 / 高壓會議', '晚食 / 宵夜']);
+  const [hooper, setHooper] = useState({ sleep: 3, stress: 4, fatigue: 3, doms: 3 });
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [selectedActivityId, setSelectedActivityId] = useState<string>('');
-  const [srpe, setSrpe] = useState(7);
+  const [srpe, setSrpe] = useState(6);
   const [hasPain, setHasPain] = useState(false);
   const [painLocation, setPainLocation] = useState('');
   const [painSeverity, setPainSeverity] = useState(3);
   const [workoutSavedMsg, setWorkoutSavedMsg] = useState(false);
 
-  const loadInitial = () => {
-    fetchDashboard().then((data) => {
-      setBundle(data);
-      const latest = data.records[data.records.length - 1];
-      if (latest?.hooper) {
-        setHooper({
-          sleep: latest.hooper.sleep,
-          stress: latest.hooper.stress,
-          fatigue: latest.hooper.fatigue,
-          doms: latest.hooper.doms,
-        });
-      }
-      if (latest?.behaviors.length) {
-        setSelectedTags(latest.behaviors.map((b) => b.tag));
-      }
-      // Find latest actual Garmin workout (today or yesterday) for activity-bound sRPE
-      const recentWorkouts = [
-        ...(data.records[data.records.length - 1]?.garmin.workouts ?? []),
-        ...(data.records[data.records.length - 2]?.garmin.workouts ?? []),
-      ];
-      if (recentWorkouts[0]) {
-        setSelectedActivityId(recentWorkouts[0].id);
-        const existingCtx = data.records
-          .slice(-2)
-          .flatMap((r) => r.workoutContexts)
-          .find((c) => c.activityId === recentWorkouts[0]!.id);
-        if (existingCtx) setSrpe(existingCtx.srpe);
-      }
-    });
+  const hydrateUiFromBundle = (data: DashboardBundle) => {
+    setBundle(data);
+    setLoadError(null);
+    const latest = data.records[data.records.length - 1];
+    if (latest?.hooper) {
+      setHooper({
+        sleep: latest.hooper.sleep,
+        stress: latest.hooper.stress,
+        fatigue: latest.hooper.fatigue,
+        doms: latest.hooper.doms,
+      });
+    }
+    setSelectedTags(latest?.behaviors.map((b) => b.tag) ?? []);
+    const recentWorkouts = [
+      ...(data.records[data.records.length - 1]?.garmin.workouts ?? []),
+      ...(data.records[data.records.length - 2]?.garmin.workouts ?? []),
+    ];
+    if (recentWorkouts[0]) {
+      setSelectedActivityId(recentWorkouts[0].id);
+      const existingCtx = data.records
+        .slice(-2)
+        .flatMap((r) => r.workoutContexts)
+        .find((c) => c.activityId === recentWorkouts[0]!.id);
+      if (existingCtx) setSrpe(existingCtx.srpe);
+    }
+  };
+
+  const loadInitial = async () => {
+    setApiError(null);
+    try {
+      const data = await fetchDashboard();
+      hydrateUiFromBundle(data);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : '無法載入遠端健康資料庫');
+    }
   };
 
   useEffect(() => {
     loadInitial();
   }, []);
+
+  // Honest connection error screen (NEVER silently serves fake demo data when configured to a real Worker!)
+  if (!bundle && loadError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-[var(--card)] border border-[var(--error)] rounded-2xl p-6 space-y-4 text-xs">
+          <h1 className="text-base font-semibold text-[var(--error)]">無法連線至你的個人健康伺服器</h1>
+          <p className="text-[var(--muted)] leading-relaxed">{loadError}</p>
+          <p className="text-[var(--muted)] leading-relaxed">
+            為避免誤把示範假資料當成你的真實生理數據，系統已拒絕自動切換至示範模式。請檢查網路、Worker 網址或 API Access Token。
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={loadInitial}
+              className="px-4 py-2 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] font-medium cursor-pointer"
+            >
+              重新連線
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                clearServerConfig();
+                setLoadError(null);
+                loadInitial();
+              }}
+              className="px-3.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] cursor-pointer"
+            >
+              清除設定並檢視示範模式
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!bundle) {
     return (
@@ -83,16 +138,17 @@ export default function App() {
     );
   }
 
-  const latestRec = bundle.records[bundle.records.length - 1]!;
-  const prevRec = bundle.records[bundle.records.length - 2];
-  const prevDate = prevRec?.date ?? latestRec.date;
-  const latestHrv = bundle.hrvSeries[bundle.hrvSeries.length - 1]!;
-  const latestSrpe = bundle.srpeTrack[bundle.srpeTrack.length - 1]!;
+  const todayLocal = getTodayInTimezone(bundle.profile.timezone);
+  const latestRec = bundle.records[bundle.records.length - 1] ?? null;
+  const activeMorningDate = latestRec?.date ?? todayLocal;
+  const prevDate = shiftIsoDate(activeMorningDate, -1);
+  const prevRec = bundle.records.find((r) => r.date === prevDate) ?? bundle.records[bundle.records.length - 2];
+  const latestHrv = bundle.hrvSeries[bundle.hrvSeries.length - 1] ?? null;
+  const latestSrpe = bundle.srpeTrack[bundle.srpeTrack.length - 1] ?? null;
   const activeExp = bundle.experiments.find((e) => e.status === 'active');
 
-  // Actual Garmin workouts from today + yesterday (supports multi-workout days!)
   const recentWorkouts = [
-    ...latestRec.garmin.workouts,
+    ...(latestRec?.garmin.workouts ?? []),
     ...(prevRec?.garmin.workouts ?? []),
   ];
   const activeWorkout =
@@ -105,95 +161,120 @@ export default function App() {
       )
     : null;
 
-  const refreshLocal = (mutator: (draft: DashboardBundle) => void) => {
+  /** Only used in explicit local demo mode; real server mode always reloads server truth! */
+  const refreshDemoLocal = (mutator: (draft: DashboardBundle) => void) => {
     const cloned = structuredClone(bundle);
     mutator(cloned);
     setBundle(
-      buildLocalBundle({
-        profile: cloned.profile,
-        records: cloned.records,
-        healthEvents: cloned.healthEvents,
-        reviews: cloned.reviews,
-        experiments: cloned.experiments,
-        auditLogs: cloned.auditLogs,
-      })
+      buildLocalBundle(
+        {
+          profile: cloned.profile,
+          records: cloned.records,
+          healthEvents: cloned.healthEvents,
+          reviews: cloned.reviews,
+          experiments: cloned.experiments,
+          auditLogs: cloned.auditLogs,
+          syncStatus: cloned.syncStatus,
+        },
+        cloned.storageMode
+      )
     );
+  };
+
+  const runServerOrDemo = async (
+    remoteFn: () => Promise<{ localDemo: boolean }>,
+    demoMutator: (draft: DashboardBundle) => void
+  ) => {
+    setApiError(null);
+    try {
+      const res = await remoteFn();
+      if (res.localDemo) {
+        refreshDemoLocal(demoMutator);
+      } else {
+        const fresh = await fetchDashboard();
+        hydrateUiFromBundle(fresh);
+      }
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : '操作寫入失敗，未儲存至伺服器');
+      throw err;
+    }
   };
 
   const handleSync = async (days = 3) => {
     setSyncing(true);
-    await postRemoteIfConfigured('/api/sync', { days });
-    const next = await fetchDashboard();
-    setBundle(next);
-    setSyncing(false);
-  };
-
-  const applyLocalHooper = (
-    nextHooper: { sleep: number; stress: number; fatigue: number; doms: number; note?: string },
-    behaviors: Array<{ behaviorDate: string; tag: string }>,
-    baseVersion?: number
-  ) => {
-    refreshLocal((d) => {
-      const rec = d.records[d.records.length - 1]!;
-      const now = new Date().toISOString();
-      rec.hooper = {
-        morningDate: rec.date,
-        ...nextHooper,
-        total: nextHooper.sleep + nextHooper.stress + nextHooper.fatigue + nextHooper.doms,
-        writtenBy: 'web_ui',
-        updatedAt: now,
-        version: (baseVersion ?? rec.hooper?.version ?? 0) + 1,
-      };
-      rec.behaviors = behaviors.map((b, i) => ({
-        id: `beh-${Date.now()}-${i}`,
-        behaviorDate: b.behaviorDate,
-        tag: b.tag,
-        writtenBy: 'web_ui',
-        updatedAt: now,
-      }));
-      d.auditLogs.unshift({
-        id: `aud-${Date.now()}`,
-        timestamp: now,
-        writtenBy: 'web_ui',
-        tool: 'log_daily_checkin',
-        targetPath: `daily/${rec.date.slice(0, 4)}/${rec.date}.json`,
-        diffSummary: `更新 Hooper=${rec.hooper.total}/28，昨夜標籤 ${behaviors.length} 項`,
-      });
-    });
+    setApiError(null);
+    try {
+      const res = await postRemote('/api/sync', { days });
+      if (!res.localDemo) {
+        const next = await fetchDashboard();
+        hydrateUiFromBundle(next);
+      }
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Garmin 同步失敗');
+    } finally {
+      setSyncing(false);
+    }
   };
 
   const handleSaveHooper = async () => {
-    const behaviors = selectedTags.map((tag) => ({
-      behaviorDate: prevDate,
-      tag,
-    }));
-    const res = await postCheckinWithConflictHandling({
-      morningDate: latestRec.date,
-      hooper,
-      behaviors,
-      writtenBy: 'web_ui',
-      expectedVersion: latestRec.hooper?.version,
-    });
-
-    if (res.status === 'conflict') {
-      setConflictModal({
-        payload: res.payload,
-        localHooper: { ...hooper },
-        localBehaviors: behaviors,
+    setApiError(null);
+    const behaviors = selectedTags.map((tag) => ({ behaviorDate: prevDate, tag }));
+    try {
+      const res = await postCheckinWithConflictHandling({
+        morningDate: activeMorningDate,
+        hooper,
+        behaviors,
+        replaceBehaviors: true,
+        writtenBy: 'web_ui',
+        expectedVersion: latestRec?.hooper?.version,
       });
-      return;
-    }
 
-    applyLocalHooper(hooper, behaviors);
-    setHooperOpen(false);
+      if (res.status === 'conflict') {
+        setConflictModal({
+          payload: res.payload,
+          localHooper: { ...hooper },
+          localBehaviors: behaviors,
+        });
+        return;
+      }
+
+      if (res.status === 'local_demo' && latestRec) {
+        refreshDemoLocal((d) => {
+          const rec = d.records[d.records.length - 1]!;
+          const now = new Date().toISOString();
+          rec.hooper = {
+            morningDate: rec.date,
+            ...hooper,
+            total: hooper.sleep + hooper.stress + hooper.fatigue + hooper.doms,
+            writtenBy: 'web_ui',
+            updatedAt: now,
+            version: (rec.hooper?.version ?? 0) + 1,
+          };
+          rec.behaviors = behaviors.map((b, i) => ({
+            id: `beh-${Date.now()}-${i}`,
+            behaviorDate: b.behaviorDate,
+            tag: b.tag,
+            writtenBy: 'web_ui',
+            updatedAt: now,
+          }));
+        });
+      } else {
+        const fresh = await fetchDashboard();
+        hydrateUiFromBundle(fresh);
+      }
+      setHooperOpen(false);
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : '儲存 Hooper 失敗');
+    }
   };
 
   const resolveConflict = async (mode: 'smart_merge' | 'overwrite' | 'reload') => {
     if (!conflictModal) return;
+    setApiError(null);
     if (mode === 'reload') {
       setConflictModal(null);
       setHooperOpen(false);
-      loadInitial();
+      await loadInitial();
       return;
     }
 
@@ -212,21 +293,24 @@ export default function App() {
         : localBehaviors;
 
     const mergedHooper =
-      mode === 'smart_merge'
-        ? { ...localHooper, note: payload.remoteHooper.note }
-        : localHooper;
+      mode === 'smart_merge' ? { ...localHooper, note: payload.remoteHooper.note } : localHooper;
 
-    await postCheckinWithConflictHandling({
-      morningDate: payload.morningDate,
-      hooper: mergedHooper,
-      behaviors: mergedBehaviors,
-      writtenBy: 'web_ui',
-      forceOverwrite: true,
-    });
-
-    applyLocalHooper(mergedHooper, mergedBehaviors, payload.remoteVersion);
-    setConflictModal(null);
-    setHooperOpen(false);
+    try {
+      await postCheckinWithConflictHandling({
+        morningDate: payload.morningDate,
+        hooper: mergedHooper,
+        behaviors: mergedBehaviors,
+        replaceBehaviors: true,
+        writtenBy: 'web_ui',
+        forceOverwrite: true,
+      });
+      const fresh = await fetchDashboard();
+      hydrateUiFromBundle(fresh);
+      setConflictModal(null);
+      setHooperOpen(false);
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : '衝突合併寫入失敗');
+    }
   };
 
   const handleSaveWorkoutSrpe = async () => {
@@ -242,85 +326,81 @@ export default function App() {
         ? { location: painLocation.trim(), severity: painSeverity }
         : undefined;
 
-    await postRemoteIfConfigured('/api/workout-context', {
-      activityId: activeWorkout.id,
-      date: activeWorkout.date,
-      durationMinutes: activeWorkout.durationMinutes,
-      srpe,
-      modality,
-      painFlag,
-    });
-
-    refreshLocal((d) => {
-      const rec = d.records.find((r) => r.date === activeWorkout.date);
-      if (!rec) return;
-      const now = new Date().toISOString();
-      const entry = {
-        activityId: activeWorkout.id,
-        date: activeWorkout.date,
-        durationMinutes: activeWorkout.durationMinutes,
-        srpe,
-        modality,
-        painFlag,
-        writtenBy: 'web_ui' as const,
-        updatedAt: now,
-      };
-      const idx = rec.workoutContexts.findIndex((c) => c.activityId === activeWorkout.id);
-      if (idx >= 0) rec.workoutContexts[idx] = entry;
-      else rec.workoutContexts.push(entry);
-
-      d.auditLogs.unshift({
-        id: `aud-${Date.now()}`,
-        timestamp: now,
-        writtenBy: 'web_ui',
-        tool: 'log_workout_context',
-        targetPath: `daily/${activeWorkout.date.slice(0, 4)}/${activeWorkout.date}.json`,
-        diffSummary: `記錄 ${activeWorkout.name} sRPE=${srpe}/10 (${srpe * activeWorkout.durationMinutes} AU)${painFlag ? ` · 刺痛(${painFlag.location} ${painFlag.severity}/10)` : ''}`,
-      });
-    });
-
+    await runServerOrDemo(
+      () =>
+        postRemote('/api/workout-context', {
+          activityId: activeWorkout.id,
+          date: activeWorkout.date,
+          durationMinutes: activeWorkout.durationMinutes,
+          srpe,
+          modality,
+          painFlag,
+        }),
+      (d) => {
+        const rec = d.records.find((r) => r.date === activeWorkout.date);
+        if (!rec) return;
+        const entry = {
+          activityId: activeWorkout.id,
+          date: activeWorkout.date,
+          durationMinutes: activeWorkout.durationMinutes,
+          srpe,
+          modality,
+          painFlag,
+          writtenBy: 'web_ui' as const,
+          updatedAt: new Date().toISOString(),
+        };
+        const idx = rec.workoutContexts.findIndex((c) => c.activityId === activeWorkout.id);
+        if (idx >= 0) rec.workoutContexts[idx] = entry;
+        else rec.workoutContexts.push(entry);
+      }
+    );
     setWorkoutSavedMsg(true);
     setTimeout(() => setWorkoutSavedMsg(false), 1600);
   };
 
   const handleMarkUnworn = async (date: string) => {
-    await postRemoteIfConfigured('/api/mark-unworn', { date });
-    refreshLocal((d) => {
-      const rec = d.records.find((r) => r.date === date);
-      if (!rec) return;
-      rec.garmin.dataQuality.validNight = false;
-      rec.garmin.dataQuality.baselineExcluded = true;
-      rec.garmin.dataQuality.exclusionReason = '使用者標記昨夜未配戴';
-      d.auditLogs.unshift({
-        id: `aud-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        writtenBy: 'web_ui',
-        tool: 'mark_unworn_night',
-        targetPath: `daily/${date.slice(0, 4)}/${date}.json`,
-        diffSummary: `標記 ${date} 為未戴錶夜（已排除 60d SWC 基線）`,
-      });
-    });
+    await runServerOrDemo(
+      () => postRemote('/api/mark-unworn', { date, unworn: true }),
+      (d) => {
+        const rec = d.records.find((r) => r.date === date);
+        if (!rec) return;
+        rec.dayFlags = {
+          unworn: true,
+          baselineExcluded: true,
+          exclusionReason: '使用者標記昨夜未配戴',
+          writtenBy: 'web_ui',
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    );
   };
 
   const handleLogHealthEvent = async (event: Omit<HealthEvent, 'id' | 'updatedAt' | 'writtenBy'>) => {
-    await postRemoteIfConfigured('/api/health-event', event);
-    refreshLocal((d) => {
-      const now = new Date().toISOString();
-      d.healthEvents.unshift({
-        ...event,
-        id: `he-${Date.now()}`,
-        writtenBy: 'web_ui',
-        updatedAt: now,
-      });
-      if (event.baselineExcluded) {
-        for (const r of d.records) {
-          if (r.date >= event.startDate && r.date <= event.endDate) {
-            r.garmin.dataQuality.baselineExcluded = true;
-            r.garmin.dataQuality.exclusionReason = `${event.eventType}: ${event.note ?? '健康事件排除'}`;
+    await runServerOrDemo(
+      () => postRemote('/api/health-event', event),
+      (d) => {
+        const now = new Date().toISOString();
+        d.healthEvents.unshift({
+          ...event,
+          id: `he-${Date.now()}`,
+          writtenBy: 'web_ui',
+          updatedAt: now,
+        });
+        if (event.baselineExcluded) {
+          for (const r of d.records) {
+            if (r.date >= event.startDate && r.date <= event.endDate) {
+              r.dayFlags = {
+                ...(r.dayFlags ?? { writtenBy: 'web_ui', updatedAt: now }),
+                baselineExcluded: true,
+                exclusionReason: `${event.eventType}: ${event.note ?? '健康事件排除'}`,
+                writtenBy: 'web_ui',
+                updatedAt: now,
+              };
+            }
           }
         }
       }
-    });
+    );
   };
 
   const handleSaveBodyPulse = async (pulse: {
@@ -331,30 +411,35 @@ export default function App() {
     hydrationOk: boolean;
     creatineActive: boolean;
   }) => {
-    await postRemoteIfConfigured('/api/body-pulse', pulse);
-    refreshLocal((d) => {
-      const rec = d.records.find((r) => r.date === pulse.date);
-      if (!rec) return;
-      rec.bodyPulse = {
-        ...rec.bodyPulse,
-        ...pulse,
-        writtenBy: 'web_ui',
-        updatedAt: new Date().toISOString(),
-      };
-    });
+    await runServerOrDemo(
+      () => postRemote('/api/body-pulse', pulse),
+      (d) => {
+        const rec = d.records.find((r) => r.date === pulse.date);
+        if (!rec) return;
+        rec.bodyPulse = {
+          ...rec.bodyPulse,
+          ...pulse,
+          writtenBy: 'web_ui',
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    );
   };
 
   const handleAdherence = async (adhered: 'yes' | 'no') => {
     if (!activeExp) return;
-    await postRemoteIfConfigured('/api/experiment/adherence', {
-      experimentId: activeExp.id,
-      adherenceDate: prevDate,
-      adhered,
-    });
-    refreshLocal((d) => {
-      const exp = d.experiments.find((e) => e.id === activeExp.id);
-      if (exp) exp.adherenceLog[prevDate] = adhered;
-    });
+    await runServerOrDemo(
+      () =>
+        postRemote('/api/experiment/adherence', {
+          experimentId: activeExp.id,
+          adherenceDate: prevDate,
+          adhered,
+        }),
+      (d) => {
+        const exp = d.experiments.find((e) => e.id === activeExp.id);
+        if (exp) exp.adherenceLog[prevDate] = adhered;
+      }
+    );
   };
 
   const lightBadge = {
@@ -365,38 +450,50 @@ export default function App() {
     partial_missing: { label: '○ 昨夜未戴錶（部分估算）', cls: 'text-[var(--muted)]' },
   }[bundle.readiness.light];
 
-  // 14-day series for Tab 1 Sparklines
+  const storageLabel =
+    bundle.storageMode === 'google_drive_do'
+      ? 'Google Drive ＋ 單寫者同步已連線'
+      : bundle.storageMode === 'google_drive'
+        ? 'Google Drive 已連線'
+        : isRemoteConfigured()
+          ? 'Worker 已連線（待設 Drive）'
+          : '本地示範模式';
+
   const last14Hrv = bundle.hrvSeries.slice(-14);
   const last14Rec = bundle.records.slice(-14);
   const last14Srpe = bundle.srpeTrack.slice(-14);
+  const validLatest = latestRec ? isEffectiveValidNight(latestRec) : false;
 
   const kpiCards = [
     {
       id: 'hrv',
       subTarget: 'autonomic' as AnalyticsSubView,
       title: '夜間 ln(rMSSD)',
-      value: latestHrv.hrvMs && latestRec.garmin.dataQuality.validNight ? `${latestHrv.hrvMs}` : '—',
+      value: latestHrv?.hrvMs && validLatest ? `${latestHrv.hrvMs}` : '—',
       unit: 'ms',
-      badge: `7d ${latestHrv.rolling7dMs?.toFixed(0) ?? '—'}ms`,
-      sub: `CV% ${latestHrv.cv7dPct?.toFixed(1) ?? '—'}% · SWC ${latestHrv.swcLowMs?.toFixed(0) ?? '—'}–${latestHrv.swcHighMs?.toFixed(0) ?? '—'}`,
+      badge: `7d ${latestHrv?.rolling7dMs?.toFixed(0) ?? '—'}ms`,
+      sub: `CV% ${latestHrv?.cv7dPct?.toFixed(1) ?? '—'}% · SWC ${latestHrv?.swcLowMs?.toFixed(0) ?? '—'}–${latestHrv?.swcHighMs?.toFixed(0) ?? '—'}`,
       info: '全面以自然對數 ln(rMSSD) 計算 60d SWC (±0.5 SD) 與 7d CV%（常態 2–8%）；僅 7d 均線或連續 ≥2 日跌破才觸發降階。',
       spark: last14Hrv.map((h) => h.hrvMs),
-      bandLow: latestHrv.swcLowMs,
-      bandHigh: latestHrv.swcHighMs,
+      bandLow: latestHrv?.swcLowMs ?? null,
+      bandHigh: latestHrv?.swcHighMs ?? null,
       color: 'var(--chart-1)',
     },
     {
       id: 'rhr',
       subTarget: 'autonomic' as AnalyticsSubView,
       title: '靜息心率 RHR',
-      value: latestHrv.rhr && latestRec.garmin.dataQuality.validNight ? `${latestHrv.rhr}` : '—',
+      value: latestHrv?.rhr && validLatest ? `${latestHrv.rhr}` : '—',
       unit: 'bpm',
-      badge: latestHrv.rhrZScore !== null ? `Z ${latestHrv.rhrZScore >= 0 ? '+' : ''}${latestHrv.rhrZScore.toFixed(1)}` : '校準',
-      sub: `60d 基線 ${latestHrv.rhrBaseline60dMean?.toFixed(1) ?? '—'} bpm`,
+      badge:
+        latestHrv?.rhrZScore !== null && latestHrv?.rhrZScore !== undefined
+          ? `Z ${latestHrv.rhrZScore >= 0 ? '+' : ''}${latestHrv.rhrZScore.toFixed(1)}`
+          : '校準',
+      sub: `60d 基線 ${latestHrv?.rhrBaseline60dMean?.toFixed(1) ?? '—'} bpm`,
       info: '若連續 ≥2 日高於基線 ≥+5 bpm 且 HRV Z ≤ -1.5，觸發感染預警紅旗 Veto。',
       spark: last14Hrv.map((h) => h.rhr),
-      bandLow: latestHrv.rhrBaseline60dMean ? latestHrv.rhrBaseline60dMean - 1.5 : null,
-      bandHigh: latestHrv.rhrBaseline60dMean ? latestHrv.rhrBaseline60dMean + 1.5 : null,
+      bandLow: latestHrv?.rhrBaseline60dMean ? latestHrv.rhrBaseline60dMean - 1.5 : null,
+      bandHigh: latestHrv?.rhrBaseline60dMean ? latestHrv.rhrBaseline60dMean + 1.5 : null,
       color: 'var(--chart-2)',
     },
     {
@@ -404,14 +501,16 @@ export default function App() {
       subTarget: 'sleep' as AnalyticsSubView,
       title: '睡眠與節律 (Tier-1)',
       value:
-        latestRec.garmin.sleep.totalMinutes && latestRec.garmin.dataQuality.validNight
+        latestRec?.garmin.sleep.totalMinutes && validLatest
           ? `${Math.floor(latestRec.garmin.sleep.totalMinutes / 60)}h ${latestRec.garmin.sleep.totalMinutes % 60}m`
           : '—',
       unit: '',
       badge: `債 ${(bundle.sleep.tier1.asymmetricSleepDebtMinutes / 60).toFixed(1)}h`,
       sub: `Mid-sleep SD ±${bundle.sleep.tier1.midSleepSdMinutes14d ?? '—'}m`,
       info: '以總睡眠時間（TST）、非對稱滾動睡眠債與晝夜節律為 Tier-1 核心；光學 Deep/REM% 為 Tier-2 僅參考。',
-      spark: last14Rec.map((r) => (r.garmin.dataQuality.validNight && r.garmin.sleep.totalMinutes ? r.garmin.sleep.totalMinutes / 60 : null)),
+      spark: last14Rec.map((r) =>
+        isEffectiveValidNight(r) && r.garmin.sleep.totalMinutes ? r.garmin.sleep.totalMinutes / 60 : null
+      ),
       bandLow: (bundle.profile.sleepTargetMinutes - 30) / 60,
       bandHigh: (bundle.profile.sleepTargetMinutes + 30) / 60,
       color: 'var(--chart-3)',
@@ -420,10 +519,10 @@ export default function App() {
       id: 'srpe',
       subTarget: 'pmc' as AnalyticsSubView,
       title: '全身負荷 sRPE-TL',
-      value: latestSrpe.uncoupledAcwr !== null ? latestSrpe.uncoupledAcwr.toFixed(2) : '護欄',
+      value: latestSrpe?.uncoupledAcwr !== null && latestSrpe?.uncoupledAcwr !== undefined ? latestSrpe.uncoupledAcwr.toFixed(2) : '護欄',
       unit: 'ACWR',
-      badge: `${latestSrpe.weeklyTotalAu} AU`,
-      sub: latestSrpe.acwrGuardedReason ?? 'Uncoupled 安全帶 0.8–1.3',
+      badge: `${latestSrpe?.weeklyTotalAu ?? 0} AU`,
+      sub: latestSrpe?.acwrGuardedReason ?? 'Uncoupled 安全帶 0.8–1.3',
       info: '軌道 A：所有活動統一用 Foster sRPE × 分鐘數計算 Uncoupled EWMA-ACWR，不與有氧 hrTSS 混算。',
       spark: last14Srpe.map((s) => s.uncoupledAcwr),
       bandLow: 0.8,
@@ -434,12 +533,12 @@ export default function App() {
       id: 'stress',
       subTarget: 'lag' as AnalyticsSubView,
       title: '夜間恢復壓力',
-      value: latestRec.garmin.stress.nightAvg !== null && latestRec.garmin.dataQuality.validNight ? `${latestRec.garmin.stress.nightAvg}` : '—',
+      value: latestRec?.garmin.stress.nightAvg !== null && latestRec?.garmin.stress.nightAvg !== undefined && validLatest ? `${latestRec.garmin.stress.nightAvg}` : '—',
       unit: '夜均',
-      badge: `BB +${latestRec.garmin.bodyBattery.charged ?? '—'}`,
+      badge: `BB +${latestRec?.garmin.bodyBattery.charged ?? '—'}`,
       sub: `14d 夜間均壓 ${bundle.sleep.tier1.avgNightStress14d ?? '—'}`,
       info: '搭配昨夜行為回溯（T-1）計算相對 28 天滾動基線殘差之 T+1 影響矩陣。',
-      spark: last14Rec.map((r) => (r.garmin.dataQuality.validNight ? r.garmin.stress.nightAvg : null)),
+      spark: last14Rec.map((r) => (isEffectiveValidNight(r) ? r.garmin.stress.nightAvg : null)),
       bandLow: 15,
       bandHigh: 25,
       color: 'var(--chart-5)',
@@ -472,7 +571,7 @@ export default function App() {
             <div className="min-w-0">
               <h1 className="text-sm sm:text-base font-semibold truncate">Venu 4 Health Lab</h1>
               <p className="text-xs text-[var(--muted)] truncate">
-                {bundle.storageMode === 'google_drive' ? 'Google Drive 已連線' : '本地示範模式'} · {latestRec.date}
+                {storageLabel} · {activeMorningDate}
               </p>
             </div>
           </div>
@@ -496,13 +595,61 @@ export default function App() {
           </div>
         </header>
 
-        {/* Global Key Expiry / Clinical Red Flag Veto Banner */}
+        {/* Honest Error / Drive Sync Queue / Key Expiry / Red Flag Banners */}
+        {apiError && (
+          <div className="rounded-xl p-3 border border-[var(--error)] bg-[var(--card)] text-xs flex items-center justify-between gap-2">
+            <span className="text-[var(--error)]">
+              <strong>✕ 伺服器操作失敗：</strong>
+              {apiError}
+            </span>
+            <button
+              type="button"
+              onClick={() => setApiError(null)}
+              className="px-2 py-1 rounded border border-[var(--border)] cursor-pointer shrink-0"
+            >
+              關閉
+            </button>
+          </div>
+        )}
+
+        {bundle.syncStatus?.lastDriveError && (
+          <div className="rounded-xl p-3 border border-[var(--warning)] bg-[var(--card)] text-xs flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong className="text-[var(--warning)]">
+                ⚠ Google Drive 同步暫停（佇列暫存 {bundle.syncStatus.pendingDriveSyncCount ?? 1} 筆，資料安全未遺失）：
+              </strong>{' '}
+              {bundle.syncStatus.lastDriveError}
+            </span>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await flushDriveSyncQueue();
+                  await loadInitial();
+                } catch (err) {
+                  setApiError(err instanceof Error ? err.message : '補推失敗');
+                }
+              }}
+              className="px-2.5 py-1 rounded bg-[var(--secondary)] text-[var(--secondary-fg)] cursor-pointer"
+            >
+              立即補推
+            </button>
+          </div>
+        )}
+
         {daysUntilKeyExpiry !== null && daysUntilKeyExpiry <= 14 && (
           <div className="rounded-xl p-3 border border-[var(--warning)] bg-[var(--card)] text-xs flex items-center justify-between gap-2">
             <span>
-              <strong className="text-[var(--warning)]">⚠ Garmin Personal API Key 將於 {daysUntilKeyExpiry} 天後到期</strong>，請儘早更新避免排程中斷。
+              <strong className="text-[var(--warning)]">
+                ⚠ Garmin Personal API Key 將於 {daysUntilKeyExpiry} 天後到期
+              </strong>
+              ，請儘早更新避免排程中斷。
             </span>
-            <button type="button" onClick={() => setTab('logbook')} className="px-2.5 py-1 rounded bg-[var(--secondary)] text-[var(--secondary-fg)] cursor-pointer">
+            <button
+              type="button"
+              onClick={() => setTab('logbook')}
+              className="px-2.5 py-1 rounded bg-[var(--secondary)] text-[var(--secondary-fg)] cursor-pointer"
+            >
               查看設定
             </button>
           </div>
@@ -533,7 +680,9 @@ export default function App() {
               type="button"
               onClick={() => setTab(id)}
               className={`px-4 py-2 rounded-lg text-sm font-medium cursor-pointer ${
-                tab === id ? 'bg-[var(--primary)] text-[var(--primary-fg)]' : 'text-[var(--muted)] hover:bg-[var(--secondary)]'
+                tab === id
+                  ? 'bg-[var(--primary)] text-[var(--primary-fg)]'
+                  : 'text-[var(--muted)] hover:bg-[var(--secondary)]'
               }`}
             >
               {label}
@@ -551,7 +700,7 @@ export default function App() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className={`text-xs font-semibold ${lightBadge.cls}`}>{lightBadge.label}</span>
                     <div className="flex items-center gap-1.5 text-xs">
-                      {latestRec.garmin.dataQuality.validNight && (
+                      {latestRec && validLatest && (
                         <button
                           type="button"
                           onClick={() => handleMarkUnworn(latestRec.date)}
@@ -586,13 +735,23 @@ export default function App() {
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)]">
                   <span className="text-xs text-[var(--muted)]">{bundle.readiness.disclaimer.slice(0, 38)}...</span>
-                  <button
-                    type="button"
-                    onClick={() => setTab('agent')}
-                    className="px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--primary)] text-[var(--primary-fg)] cursor-pointer"
-                  >
-                    開啟晨間專家 Prompt →
-                  </button>
+                  {bundle.records.length === 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSync(7)}
+                      className="px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--primary)] text-[var(--primary-fg)] cursor-pointer"
+                    >
+                      開始首次 7 天 Garmin 同步 →
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setTab('agent')}
+                      className="px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--primary)] text-[var(--primary-fg)] cursor-pointer"
+                    >
+                      開啟晨間專家 Prompt →
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -645,7 +804,7 @@ export default function App() {
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <strong className="text-sm">每日專業微評估（Hooper ＋ 活動綁定 sRPE ＋ 昨夜 T-1）</strong>
                       <span className="px-2 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] tabular-nums">
-                        {latestRec.hooper ? `${latestRec.hooper.total}/28 · ${latestRec.hooper.writtenBy}` : '尚未打卡'}
+                        {latestRec?.hooper ? `${latestRec.hooper.total}/28 · ${latestRec.hooper.writtenBy}` : '尚未打卡'}
                       </span>
                     </div>
                     <span className="text-xs text-[var(--primary)] font-medium">{hooperOpen ? '收折 ▲' : '展開打卡 ▾'}</span>
@@ -653,7 +812,6 @@ export default function App() {
 
                   {hooperOpen && (
                     <div className="px-4 pb-4 pt-2 border-t border-[var(--border)] space-y-4 text-xs">
-                      {/* 7-tap Hooper */}
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         {(
                           [
@@ -693,9 +851,8 @@ export default function App() {
                         <span className="text-[var(--muted)]">{bundle.readiness.divergence.message}</span>
                       </div>
 
-                      {/* T-1 Behavior Tags */}
                       <div className="space-y-2">
-                        <div className="font-semibold">昨夜行為回溯（歸屬昨日 {prevDate} · 影響今早恢復）</div>
+                        <div className="font-semibold">昨夜行為回溯（歸屬昨日 {prevDate} · 支援點選新增與取消）</div>
                         <div className="flex flex-wrap gap-2">
                           {bundle.profile.customTags.map((tag) => {
                             const active = selectedTags.includes(tag);
@@ -820,7 +977,7 @@ export default function App() {
                             )}
                           </>
                         ) : (
-                          <div className="text-[var(--muted)]">近兩日尚未同步到 Garmin 運動紀錄（休息日）。</div>
+                          <div className="text-[var(--muted)]">近兩日尚未同步到運動紀錄（休息日）。</div>
                         )}
                       </div>
                     </div>
@@ -899,34 +1056,39 @@ export default function App() {
           <AgentHub
             bundle={bundle}
             onSaveManualReview={async ({ protocol, sourceAgent, title, summary }) => {
-              await postRemoteIfConfigured('/api/review', {
-                date: latestRec.date,
-                protocol,
-                sourceAgent,
-                title,
-                summary,
-              });
-              refreshLocal((d) => {
-                d.reviews.unshift({
-                  id: `rev-${Date.now()}`,
-                  date: latestRec.date,
-                  protocol: protocol as ExpertProtocolId,
-                  sourceAgent: sourceAgent as AgentSource,
-                  title,
-                  summary,
-                  actionItems: [],
-                  activeConstraints: [],
-                  redFlags: [],
-                  createdAt: new Date().toISOString(),
-                });
-              });
+              await runServerOrDemo(
+                () =>
+                  postRemote('/api/review', {
+                    date: activeMorningDate,
+                    protocol,
+                    sourceAgent,
+                    title,
+                    summary,
+                  }),
+                (d) => {
+                  d.reviews.unshift({
+                    id: `rev-${Date.now()}`,
+                    date: activeMorningDate,
+                    protocol: protocol as ExpertProtocolId,
+                    sourceAgent: sourceAgent as AgentSource,
+                    title,
+                    summary,
+                    actionItems: [],
+                    activeConstraints: [],
+                    redFlags: [],
+                    createdAt: new Date().toISOString(),
+                  });
+                }
+              );
             }}
             onUndoAudit={async (auditId) => {
-              await postRemoteIfConfigured(`/api/audit/${auditId}/undo`, {});
-              refreshLocal((d) => {
-                const a = d.auditLogs.find((x) => x.id === auditId);
-                if (a) a.undone = true;
-              });
+              await runServerOrDemo(
+                () => postRemote(`/api/audit/${auditId}/undo`, {}),
+                (d) => {
+                  const a = d.auditLogs.find((x) => x.id === auditId);
+                  if (a) a.undone = true;
+                }
+              );
             }}
           />
         )}
@@ -936,43 +1098,55 @@ export default function App() {
           <LogbookView
             bundle={bundle}
             onUpdateProfile={async (patch: Partial<PhysiologyProfile>) => {
-              await postRemoteIfConfigured('/api/profile', patch, 'PUT');
-              refreshLocal((d) => {
-                d.profile = { ...d.profile, ...patch };
-              });
+              await runServerOrDemo(
+                () => postRemote('/api/profile', patch, 'PUT'),
+                (d) => {
+                  d.profile = { ...d.profile, ...patch };
+                }
+              );
             }}
-            onTriggerBackfill={() => handleSync(90)}
             onServerReconnected={loadInitial}
             onLogHealthEvent={handleLogHealthEvent}
             onMarkUnworn={handleMarkUnworn}
-            onRetroSaveCheckin={async ({ morningDate, hooper: h, behaviorDate, tags }) => {
+            onRetroSaveCheckin={async ({ morningDate, hooper: h, behaviorDate, tags, expectedVersion }) => {
               const behaviors = tags.map((tag) => ({ behaviorDate, tag }));
-              await postRemoteIfConfigured('/api/checkin', {
+              const res = await postCheckinWithConflictHandling({
                 morningDate,
                 hooper: h,
                 behaviors,
+                replaceBehaviors: true,
                 writtenBy: 'web_ui',
+                expectedVersion,
               });
-              refreshLocal((d) => {
-                const rec = d.records.find((r) => r.date === morningDate);
-                if (!rec) return;
-                const now = new Date().toISOString();
-                rec.hooper = {
-                  morningDate,
-                  ...h,
-                  total: h.sleep + h.stress + h.fatigue + h.doms,
-                  writtenBy: 'web_ui',
-                  updatedAt: now,
-                  version: (rec.hooper?.version ?? 0) + 1,
-                };
-                rec.behaviors = behaviors.map((b, i) => ({
-                  id: `beh-retro-${Date.now()}-${i}`,
-                  behaviorDate: b.behaviorDate,
-                  tag: b.tag,
-                  writtenBy: 'web_ui',
-                  updatedAt: now,
-                }));
-              });
+              if (res.status === 'conflict') {
+                setConflictModal({ payload: res.payload, localHooper: h, localBehaviors: behaviors });
+                return;
+              }
+              if (res.status === 'local_demo') {
+                refreshDemoLocal((d) => {
+                  const rec = d.records.find((r) => r.date === morningDate);
+                  if (!rec) return;
+                  const now = new Date().toISOString();
+                  rec.hooper = {
+                    morningDate,
+                    ...h,
+                    total: h.sleep + h.stress + h.fatigue + h.doms,
+                    writtenBy: 'web_ui',
+                    updatedAt: now,
+                    version: (rec.hooper?.version ?? 0) + 1,
+                  };
+                  rec.behaviors = behaviors.map((b, i) => ({
+                    id: `beh-retro-${Date.now()}-${i}`,
+                    behaviorDate: b.behaviorDate,
+                    tag: b.tag,
+                    writtenBy: 'web_ui',
+                    updatedAt: now,
+                  }));
+                });
+              } else {
+                const fresh = await fetchDashboard();
+                hydrateUiFromBundle(fresh);
+              }
             }}
           />
         )}
@@ -1014,7 +1188,11 @@ export default function App() {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">{infoSheet.title}</h3>
-              <button type="button" onClick={() => setInfoSheet(null)} className="px-2.5 py-1 rounded border border-[var(--border)] cursor-pointer">
+              <button
+                type="button"
+                onClick={() => setInfoSheet(null)}
+                className="px-2.5 py-1 rounded border border-[var(--border)] cursor-pointer"
+              >
                 關閉
               </button>
             </div>
@@ -1023,83 +1201,14 @@ export default function App() {
         </div>
       )}
 
-      {/* 409 Optimistic Concurrency Conflict Merge Modal */}
+      {/* Extracted 409 Optimistic Concurrency Conflict Merge Modal */}
       {conflictModal && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full sm:max-w-lg bg-[var(--card)] border border-[var(--warning)] rounded-t-2xl sm:rounded-2xl p-5 space-y-3.5 text-xs">
-            <div className="space-y-1">
-              <h3 className="text-sm font-semibold text-[var(--warning)]">
-                ⚠ 偵測到多端寫入版本衝突（HTTP 409）
-              </h3>
-              <p className="text-[var(--muted)] leading-relaxed">
-                {conflictModal.payload.morningDate} 的主觀紀錄已被{' '}
-                <strong>{conflictModal.payload.remoteHooper.writtenBy}</strong> 更新至{' '}
-                <code className="font-mono">v{conflictModal.payload.remoteVersion}</code>
-                （你編輯中的是 <code className="font-mono">v{conflictModal.payload.expectedVersion}</code>）。
-                為避免靜默覆寫，請選擇合併方式：
-              </p>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-1">
-                <div className="font-semibold text-[var(--muted)]">
-                  遠端版本 ({conflictModal.payload.remoteHooper.writtenBy})
-                </div>
-                <div className="font-mono">
-                  睡 {conflictModal.payload.remoteHooper.sleep} · 壓 {conflictModal.payload.remoteHooper.stress} · 疲{' '}
-                  {conflictModal.payload.remoteHooper.fatigue} · 痠 {conflictModal.payload.remoteHooper.doms}（總{' '}
-                  {conflictModal.payload.remoteHooper.total}/28）
-                </div>
-                {conflictModal.payload.remoteHooper.note && (
-                  <div className="text-[var(--muted)] truncate">備註：{conflictModal.payload.remoteHooper.note}</div>
-                )}
-                <div className="text-[var(--muted)]">
-                  標籤：{conflictModal.payload.remoteBehaviors.map((b) => `#${b.tag}`).join(' ') || '無'}
-                </div>
-              </div>
-
-              <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--primary)] space-y-1">
-                <div className="font-semibold text-[var(--primary)]">你目前編輯的版本</div>
-                <div className="font-mono">
-                  睡 {conflictModal.localHooper.sleep} · 壓 {conflictModal.localHooper.stress} · 疲{' '}
-                  {conflictModal.localHooper.fatigue} · 痠 {conflictModal.localHooper.doms}（總{' '}
-                  {conflictModal.localHooper.sleep +
-                    conflictModal.localHooper.stress +
-                    conflictModal.localHooper.fatigue +
-                    conflictModal.localHooper.doms}
-                  /28）
-                </div>
-                <div className="text-[var(--muted)]">
-                  標籤：{conflictModal.localBehaviors.map((b) => `#${b.tag}`).join(' ') || '無'}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => resolveConflict('smart_merge')}
-                className="flex-1 py-2.5 px-3 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] font-medium cursor-pointer"
-              >
-                智慧合併（保留遠端備註/標籤＋套用我的分數）
-              </button>
-              <button
-                type="button"
-                onClick={() => resolveConflict('overwrite')}
-                className="py-2.5 px-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] font-medium cursor-pointer"
-              >
-                以我的版本覆蓋
-              </button>
-              <button
-                type="button"
-                onClick={() => resolveConflict('reload')}
-                className="py-2.5 px-3 rounded-lg text-[var(--muted)] cursor-pointer"
-              >
-                載入遠端
-              </button>
-            </div>
-          </div>
-        </div>
+        <ConflictModal
+          payload={conflictModal.payload}
+          localHooper={conflictModal.localHooper}
+          localBehaviors={conflictModal.localBehaviors}
+          onResolve={resolveConflict}
+        />
       )}
     </div>
   );

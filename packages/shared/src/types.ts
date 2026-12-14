@@ -1,4 +1,58 @@
-export type AgentSource = 'web_ui' | 'gpt' | 'gemini' | 'muse' | 'cron_sync' | 'manual_paste';
+export const VAULT_SCHEMA_VERSION = 2;
+
+export type AgentSource =
+  | 'web_ui'
+  | 'gpt'
+  | 'gemini'
+  | 'muse'
+  | 'cron_sync'
+  | 'health_connect'
+  | 'manual_paste';
+
+export type HealthDataSource = 'garmin' | 'health_connect' | 'manual';
+
+export interface DayFlags {
+  unworn?: boolean;
+  baselineExcluded?: boolean;
+  exclusionReason?: string;
+  writtenBy: AgentSource;
+  updatedAt: string;
+}
+
+export interface SyncHealthStatus {
+  lastGarminSyncAt?: string;
+  lastGarminError?: string;
+  lastDriveSyncAt?: string;
+  lastDriveError?: string;
+  pendingDriveSyncCount?: number;
+  lastHealthConnectSyncAt?: string;
+}
+
+export interface HealthConnectDailyPayload {
+  date: string; // YYYY-MM-DD
+  weightKg?: number | null;
+  bodyFatPct?: number | null;
+  restingHr?: number | null;
+  hrvRmssdMs?: number | null;
+  sleepTotalMinutes?: number | null;
+  sleepDeepMinutes?: number | null;
+  sleepRemMinutes?: number | null;
+  sleepLightMinutes?: number | null;
+  sleepAwakeMinutes?: number | null;
+  stepsTotal?: number | null;
+  spo2Avg?: number | null;
+  respirationBrpm?: number | null;
+  workouts?: Array<{
+    id: string;
+    name: string;
+    type: WorkoutSummary['type'];
+    durationMinutes: number;
+    avgHr?: number;
+    maxHr?: number;
+    activeCalories?: number;
+    steps?: number;
+  }>;
+}
 
 export type CalibrationStage = 'day_1_6' | 'day_7_27' | 'day_28_59' | 'calibrated_60d';
 
@@ -24,6 +78,8 @@ export interface PhysiologyProfile {
   dailyNeatStepGoal: number;
   bodyGoalPhase: BodyGoalPhase;
   customTags: string[];
+  /** IANA timezone for local morning date & sync calculations (default: Asia/Taipei) */
+  timezone?: string;
   /** Optional flags that modify HR interpretation */
   betaBlockerActive?: boolean;
   menstrualTrackingEnabled?: boolean;
@@ -206,6 +262,10 @@ export type ExpertProtocolId = 'daily' | 'stress' | 'pmc' | 'experiment' | 'long
 export interface DailyVaultRecord {
   date: string;
   garmin: DailyGarminMetrics;
+  /** User/Agent flags strictly decoupled from Garmin raw payload so re-syncs never wipe them */
+  dayFlags?: DayFlags;
+  /** Physiological data sources that contributed to this day */
+  sources?: HealthDataSource[];
   hooper?: HooperCheckin;
   workoutContexts: WorkoutContext[];
   behaviors: BehaviorEvent[];

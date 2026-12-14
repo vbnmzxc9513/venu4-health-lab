@@ -59,8 +59,8 @@ jobs:
 
       - name: Build web assets for Android
         env:
+          # Never embed API_ACCESS_TOKEN into public APK bundles; configure token inside the app instead.
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
-          VITE_API_ACCESS_TOKEN: ${{ secrets.VITE_API_ACCESS_TOKEN }}
         run: npm run build -w @venu4/web
 
       - name: Sync Capacitor Android project

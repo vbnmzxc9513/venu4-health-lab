@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './merge.js';
 export * from './math/hrv.js';
 export * from './math/load.js';
 export * from './math/sleep.js';
