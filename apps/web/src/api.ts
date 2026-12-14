@@ -18,6 +18,7 @@ import {
   type AerobicZoneSummary,
   type BodyAnalyticsSummary,
   type SleepAnalyticsSummary,
+  type SportBreakdownSummary,
   type SrpeLoadDay,
   type TagLagImpact,
   computeAerobicPmcTrack,
@@ -27,6 +28,7 @@ import {
   computeHrvSeries,
   computeLagAttribution,
   computeSleepAnalytics,
+  computeSportBreakdown,
   computeSrpeLoadTrack,
   generateDemoDataset,
   getTodayInTimezone,
@@ -43,6 +45,7 @@ export interface DashboardBundle {
   srpeTrack: SrpeLoadDay[];
   pmcTrack: AerobicPmcDay[];
   zones: AerobicZoneSummary;
+  sportBreakdown: SportBreakdownSummary;
   sleep: SleepAnalyticsSummary;
   body: BodyAnalyticsSummary;
   attribution: TagLagImpact[];
@@ -281,6 +284,7 @@ export function buildLocalBundle(
   const srpeTrack = computeSrpeLoadTrack(raw.records);
   const pmcTrack = computeAerobicPmcTrack(raw.records, raw.profile);
   const zones = computeAerobicZoneDistribution(raw.records, 28);
+  const sportBreakdown = computeSportBreakdown(raw.records, raw.profile, 28);
   const sleep = computeSleepAnalytics(raw.records, raw.profile.sleepTargetMinutes);
   const body = computeBodyAnalytics(raw.records, raw.profile);
   const attribution = computeLagAttribution(raw.records);
@@ -301,6 +305,7 @@ export function buildLocalBundle(
     srpeTrack,
     pmcTrack,
     zones,
+    sportBreakdown,
     sleep,
     body,
     attribution,

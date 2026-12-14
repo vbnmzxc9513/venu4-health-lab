@@ -7,7 +7,13 @@ import type {
   ReadinessAssessment,
 } from './types.js';
 import type { BodyAnalyticsSummary } from './math/body.js';
-import type { AerobicPmcDay, AerobicZoneSummary, SrpeLoadDay } from './math/load.js';
+import type {
+  AerobicPmcDay,
+  AerobicZoneSummary,
+  SportBreakdownSummary,
+  SrpeLoadDay,
+} from './math/load.js';
+import { formatPaceMinSec } from './math/load.js';
 import type { SleepAnalyticsSummary } from './math/sleep.js';
 import { NON_MEDICAL_DISCLAIMER } from './math/readiness.js';
 
@@ -24,6 +30,7 @@ export interface PromptBuildInput {
   zones: AerobicZoneSummary;
   sleep: SleepAnalyticsSummary;
   body: BodyAnalyticsSummary;
+  sportBreakdown?: SportBreakdownSummary;
   recentReviews: AiConsultReview[];
   activeExperiments: Nof1Experiment[];
 }
@@ -50,6 +57,7 @@ export function buildExpertPrompt(input: PromptBuildInput): string {
     zones,
     sleep,
     body,
+    sportBreakdown,
     recentReviews,
     activeExperiments,
   } = input;
@@ -69,7 +77,7 @@ export function buildExpertPrompt(input: PromptBuildInput): string {
     '[科學嚴謹度與安全護欄]',
     '1. 必須核對樣本數 N 與基線校準階段；禁止依賴單夜腕式光學 Deep/REM% 下定論。',
     '2. T+1 行為矩陣僅代表觀察關聯，N < 15 須明確標註低信度且須留意共線干擾（如飲酒伴隨晚睡）。',
-    '3. 嚴格區分「軌道 A：全身 sRPE-TL（AU）」與「軌道 B：有氧 hrTSS（PMC）」，不可混算。',
+    '3. 嚴格區分「軌道 A：全身 sRPE-TL（AU，含重訓／羽球／跑步）」與「軌道 B：純耐力有氧 hrTSS（PMC，排除重訓與間歇羽球）」，不可混算。',
     '4. 跨模型一致性：除非偵測臨床紅旗或連續 7 天趨勢逆轉，否則不得推翻前一位 AI 顧問已建立的進行中實驗或本週約束。',
     `5. 醫療邊界：${NON_MEDICAL_DISCLAIMER}`,
   ].join('\n');
@@ -77,15 +85,15 @@ export function buildExpertPrompt(input: PromptBuildInput): string {
   if (mode === 'mcp') {
     const stepByProtocol: Record<ExpertProtocolId, string> = {
       daily:
-        '呼叫 get_today_briefing()，精簡輸出（≤150 字）：① 今日三階燈號與修正版四象限判讀；② 今日具體訓練處方（明確心率區間 / RIR / 時長）；③ 今晚 Top 1 恢復動作。',
+        '呼叫 get_today_briefing()，精簡輸出（≤150 字）：① 今日三階燈號與修正版四象限判讀；② 今日具體訓練處方（依跑步／羽球／重訓給明確心率區間、RIR 或時長，留意近 72h 下肢肌群重疊）；③ 今晚 Top 1 恢復動作。',
       stress:
         '呼叫 get_today_briefing()、get_trends(days=30) 與 get_lag_correlations()，交叉比對客觀 ln(rMSSD)/CV%/夜壓與主觀 Hooper，區分「生理耗損 vs 認知情緒過載」，並提出實證副交感干預策略。',
       pmc:
-        '呼叫 get_trends(days=30)，分別判讀「軌道 A：sRPE-TL Uncoupled ACWR & Monotony」與「軌道 B：有氧 hrTSS PMC & 三區間分佈」，結合體重 EWMA、腰圍與真實 NEAT 評估下週週期調整。',
+        '呼叫 get_trends(days=30)，分別判讀「軌道 A：sRPE-TL Uncoupled ACWR & Monotony」、「軌道 B：有氧 hrTSS PMC & 三區間分佈」與「三項專項拆解（跑步配速/EF、羽球 Z4-5/無氧TE、重訓週組數/RIR/72h 肌群）」，結合體重 EWMA、腰圍與真實 NEAT 評估下週週期調整。',
       experiment:
         '呼叫 get_lag_correlations() 與 list_consult_logs(limit=5)，依 N-of-1 規範（單一變因、預註冊 Tier-1 主指標 ln_rmssd / resting_hr / sleep_tst / mid_sleep_sd、依從率 ≥ 80% 驗收）設計或結案 14 天實驗。',
       longitudinal:
-        '呼叫 get_trends(days=180) 與 list_consult_logs(limit=10)，評估相同負荷下的長期 RHR/HRV 效率適應、季節／工作週期規律與生病頻率。',
+        '呼叫 get_trends(days=180) 與 list_consult_logs(limit=10)，評估相同負荷下的長期 RHR/HRV 與跑步有氧效率 (EF) 適應、季節／工作週期規律與生病頻率。',
     };
 
     const lines = [
@@ -127,6 +135,26 @@ export function buildExpertPrompt(input: PromptBuildInput): string {
     `- 主觀 Hooper：${hooper ? `${hooper.total}/28（睡${hooper.sleep} 壓${hooper.stress} 疲${hooper.fatigue} 痠${hooper.doms}）` : '未填寫'} | 主客觀狀態：${readiness.divergence.status}`,
     `- 相關行為標籤（已對齊日期）：${tagText}`,
   ];
+
+  if (sportBreakdown) {
+    const { running, badminton, strength } = sportBreakdown;
+    const efTrendStr =
+      running.efTrendPct !== null
+        ? `（${running.efTrendPct >= 0 ? '+' : ''}${running.efTrendPct}%）`
+        : '';
+    lines.push(
+      `- 跑步（近 ${sportBreakdown.windowDays} 天）：${running.sessions} 次 / ${running.totalDistanceKm} km | 均配速 ${formatPaceMinSec(running.avgPaceSecPerKm)} | 均心率 ${running.avgHr ?? '—'} bpm | 有氧效率 EF ${running.efficiencyFactor ?? '—'}${efTrendStr}`
+    );
+    lines.push(
+      `- 羽球（近 ${sportBreakdown.windowDays} 天）：${badminton.sessions} 次 / ${badminton.totalMinutes} 分鐘 | 均/峰值心率 ${badminton.avgHr ?? '—'}/${badminton.peakHr ?? '—'} bpm | Z4-5 高強度 ${badminton.highIntensityZ45Minutes}m | 無氧 TE ${badminton.avgAnaerobicTe ?? '—'} | sRPE ${badminton.srpeTotalAu} AU`
+    );
+    lines.push(
+      `- 重訓（近 ${sportBreakdown.windowDays} 天）：${strength.sessions} 次 | 週均有效組數 ${strength.weeklySets} 組 | 均 RIR ${strength.avgRir ?? '—'} | sRPE ${strength.srpeTotalAu} AU | 近 72h 肌群：${strength.recentMuscleGroups72h.join('、') || '無紀錄'}`
+    );
+    if (sportBreakdown.lowerBodyOverlapWarning) {
+      lines.push(`- ⚠ 下肢負荷重疊提醒：${sportBreakdown.lowerBodyOverlapWarning}`);
+    }
+  }
 
   if (readiness.redFlags.length > 0) {
     lines.push(`- ⚠ 系統臨床紅旗：${readiness.redFlags.map((f) => `${f.title}（${f.detail}）`).join('；')}`);

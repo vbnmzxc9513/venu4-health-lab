@@ -47,10 +47,13 @@ export interface HealthConnectDailyPayload {
     name: string;
     type: WorkoutSummary['type'];
     durationMinutes: number;
+    distanceMeters?: number;
     avgHr?: number;
     maxHr?: number;
     activeCalories?: number;
     steps?: number;
+    totalSets?: number;
+    totalReps?: number;
   }>;
 }
 
@@ -90,13 +93,25 @@ export interface WorkoutSummary {
   id: string;
   date: string; // YYYY-MM-DD
   name: string;
-  type: 'running' | 'cycling' | 'swimming' | 'strength' | 'walking' | 'hiit' | 'other';
+  type: 'running' | 'badminton' | 'cycling' | 'swimming' | 'strength' | 'walking' | 'hiit' | 'other';
   isAerobicEndurance: boolean;
   durationMinutes: number;
+  /** Distance in meters (primarily running / cycling / swimming) */
+  distanceMeters?: number;
+  /** Derived average pace in seconds per km when distanceMeters > 100 */
+  avgPaceSecPerKm?: number;
   avgHr?: number;
   maxHr?: number;
   activeCalories?: number;
   steps?: number;
+  /** Garmin Aerobic Training Effect (0.0..5.0) */
+  aerobicTe?: number;
+  /** Garmin Anaerobic Training Effect (0.0..5.0 — key for badminton rallies & intervals) */
+  anaerobicTe?: number;
+  /** Strength session working sets / reps / total volume load from Garmin or user */
+  totalSets?: number;
+  totalReps?: number;
+  volumeLoadKg?: number;
   /** Seconds spent in Garmin HR zones 1..5 */
   hrZoneSeconds?: [number, number, number, number, number];
 }
@@ -107,7 +122,11 @@ export interface WorkoutContext {
   durationMinutes: number;
   /** Full Foster 0..10 integer scale */
   srpe: number;
-  modality: 'strength' | 'aerobic' | 'mixed';
+  modality: 'strength' | 'aerobic' | 'racket' | 'mixed';
+  /** Optional strength training metadata (muscle groups, RIR 0..5, working sets) */
+  muscleGroups?: string[];
+  rir?: number;
+  totalSets?: number;
   painFlag?: {
     location: string;
     severity: number; // 0..10

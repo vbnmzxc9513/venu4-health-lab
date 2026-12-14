@@ -272,6 +272,10 @@ export function mergeHealthConnectPayload(
           (w.type === hw.type && Math.abs(w.durationMinutes - hw.durationMinutes) <= 5)
       );
       if (!alreadyExists) {
+        const pace =
+          hw.distanceMeters && hw.distanceMeters > 100 && hw.durationMinutes > 0
+            ? Math.round((hw.durationMinutes * 60) / (hw.distanceMeters / 1000))
+            : undefined;
         g.workouts.push({
           id: hcId,
           date: hc.date,
@@ -279,10 +283,14 @@ export function mergeHealthConnectPayload(
           type: hw.type,
           isAerobicEndurance: hw.type === 'running' || hw.type === 'cycling' || hw.type === 'swimming',
           durationMinutes: Math.round(hw.durationMinutes),
+          distanceMeters: hw.distanceMeters,
+          avgPaceSecPerKm: pace,
           avgHr: hw.avgHr,
           maxHr: hw.maxHr,
           activeCalories: hw.activeCalories,
           steps: hw.steps,
+          totalSets: hw.totalSets,
+          totalReps: hw.totalReps,
         });
       }
     }

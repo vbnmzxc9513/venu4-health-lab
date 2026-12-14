@@ -139,13 +139,14 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
     const tst = isMissingNight ? null : Math.round(435 + (r - 0.5) * 55 + (isWeekend ? 25 : 0) - (hadAlcohol ? 45 : 0));
     const midSleep = isMissingNight ? null : Math.round(200 + (isWeekend ? 48 : 0) + (r - 0.5) * 30);
 
-    // Workouts: Mon/Thu aerobic run, Tue/Fri strength
+    // Workouts: Mon/Thu aerobic run, Tue/Fri strength, Wed badminton
     const workouts: DailyVaultRecord['garmin']['workouts'] = [];
     const workoutContexts: DailyVaultRecord['workoutContexts'] = [];
     let workoutSteps = 0;
 
     if (dow === 1 || dow === 4) {
       const dur = dow === 1 ? 45 : 50;
+      const dist = dow === 1 ? Math.round(7600 + idx * 8) : Math.round(9200 + idx * 10);
       workoutSteps = dur * 165;
       workouts.push({
         id: `act-${date}-run`,
@@ -154,10 +155,14 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
         type: 'running',
         isAerobicEndurance: true,
         durationMinutes: dur,
+        distanceMeters: dist,
+        avgPaceSecPerKm: Math.round((dur * 60) / (dist / 1000)),
         avgHr: dow === 1 ? 142 : 155,
         maxHr: dow === 1 ? 156 : 172,
         activeCalories: dur * 10,
         steps: workoutSteps,
+        aerobicTe: dow === 1 ? 3.2 : 3.9,
+        anaerobicTe: dow === 1 ? 0.4 : 1.6,
         hrZoneSeconds: dow === 1 ? [300, 1800, 480, 120, 0] : [240, 1320, 1020, 420, 0],
       });
       workoutContexts.push({
@@ -183,6 +188,8 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
         maxHr: 156,
         activeCalories: 310,
         steps: workoutSteps,
+        totalSets: dow === 2 ? 18 : 16,
+        totalReps: dow === 2 ? 168 : 132,
         hrZoneSeconds: [1200, 1320, 480, 120, 0],
       });
       workoutContexts.push({
@@ -191,8 +198,39 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
         durationMinutes: dur,
         srpe: 7,
         modality: 'strength',
+        muscleGroups: dow === 2 ? ['胸/推', '背/拉', '肩/手臂'] : ['下肢', '核心'],
+        rir: 2,
+        totalSets: dow === 2 ? 18 : 16,
         writtenBy: offset === 1 ? 'muse' : 'web_ui',
         updatedAt: `${date}T20:10:00+08:00`,
+      });
+    } else if (dow === 3) {
+      const dur = 80;
+      workoutSteps = 5400;
+      workouts.push({
+        id: `act-${date}-bad`,
+        date,
+        name: '羽球雙打對練',
+        type: 'badminton',
+        isAerobicEndurance: false,
+        durationMinutes: dur,
+        avgHr: 146,
+        maxHr: 176,
+        activeCalories: 620,
+        steps: workoutSteps,
+        aerobicTe: 3.4,
+        anaerobicTe: 3.1,
+        hrZoneSeconds: [600, 1500, 1380, 1020, 300],
+      });
+      // Leave the most recent Wednesday unlogged if within last 2 days to showcase sRPE alert cleanly, else log it
+      workoutContexts.push({
+        activityId: `act-${date}-bad`,
+        date,
+        durationMinutes: dur,
+        srpe: 7,
+        modality: 'racket',
+        writtenBy: 'web_ui',
+        updatedAt: `${date}T21:45:00+08:00`,
       });
     }
 

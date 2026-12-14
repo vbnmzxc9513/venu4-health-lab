@@ -8,7 +8,9 @@ import {
   computeHrvSeries,
   computeLagAttribution,
   computeSleepAnalytics,
+  computeSportBreakdown,
   computeSrpeLoadTrack,
+  formatPaceMinSec,
   isEffectiveBaselineExcluded,
 } from '@venu4/shared';
 import type { VaultState } from './types.js';
@@ -82,6 +84,7 @@ export function renderLatestBriefingMarkdown(state: VaultState): string {
   const pmc = computeAerobicPmcTrack(state.records, state.profile);
   const sleep = computeSleepAnalytics(state.records, state.profile.sleepTargetMinutes);
   const body = computeBodyAnalytics(state.records, state.profile);
+  const sportBreakdown = computeSportBreakdown(state.records, state.profile, 28);
   const readiness = computeDailyReadiness({
     records: state.records,
     hrvSeries,
@@ -101,6 +104,8 @@ export function renderLatestBriefingMarkdown(state: VaultState): string {
     return `| ${r.date}${flag} | ${r.garmin.hrvNightMs ?? '—'} | ${r.garmin.restingHr ?? '—'} | ${r.garmin.sleep.totalMinutes ?? '—'}m | ${r.garmin.steps.neatSteps} | ${r.hooper?.total ?? '—'} |`;
   });
 
+  const triSportLine = `- **三項專項 (28d)**：跑步 ${sportBreakdown.running.sessions} 次/${sportBreakdown.running.totalDistanceKm}km (均配速 ${formatPaceMinSec(sportBreakdown.running.avgPaceSecPerKm)} / EF ${sportBreakdown.running.efficiencyFactor ?? '—'})；羽球 ${sportBreakdown.badminton.sessions} 次 (Z4-5 ${sportBreakdown.badminton.highIntensityZ45Minutes}m / 無氧TE ${sportBreakdown.badminton.avgAnaerobicTe ?? '—'})；重訓 ${sportBreakdown.strength.sessions} 次 (週均 ${sportBreakdown.strength.weeklySets} 組 / RIR ${sportBreakdown.strength.avgRir ?? '—'} / 72h 肌群：${sportBreakdown.strength.recentMuscleGroups72h.join('、') || '無'})`;
+
   return [
     `# Venu 4 Health Lab — 最新晨間簡報 (${latestRec.date})`,
     '',
@@ -108,6 +113,8 @@ export function renderLatestBriefingMarkdown(state: VaultState): string {
     `- **處方建議**：${readiness.prescription}`,
     `- **60d SWC (ln rMSSD)**：${latestHrv.swcLowMs?.toFixed(0) ?? '—'}–${latestHrv.swcHighMs?.toFixed(0) ?? '—'} ms | 7d 均 ${latestHrv.rolling7dMs?.toFixed(0) ?? '—'} ms | 7d CV% ${latestHrv.cv7dPct?.toFixed(1) ?? '—'}%`,
     `- **雙軌負荷**：軌道 A (sRPE-TL) 週 ${latestSrpe.weeklyTotalAu} AU / Uncoupled ACWR ${latestSrpe.uncoupledAcwr?.toFixed(2) ?? '校準中'}；軌道 B (有氧 hrTSS) CTL ${latestPmc.ctl42d} / ATL ${latestPmc.atl7d} / TSB ${latestPmc.tsb}`,
+    triSportLine,
+    ...(sportBreakdown.lowerBodyOverlapWarning ? [`- **下肢負荷提醒**：${sportBreakdown.lowerBodyOverlapWarning}`] : []),
     `- **體態與真實 NEAT**：EWMA ${body.ewma7dKg ?? '—'} kg (${body.weeklyChangePct ?? '—'}%/wk) | 真實 NEAT ${body.avgNeatSteps14d ?? '—'} 步/日`,
     '',
     '## 近 14 日摘要表',
@@ -142,6 +149,7 @@ export function computeFullAnalyticsBundle(state: VaultState) {
   const srpeTrack = computeSrpeLoadTrack(state.records);
   const pmcTrack = computeAerobicPmcTrack(state.records, state.profile);
   const zones = computeAerobicZoneDistribution(state.records, 28);
+  const sportBreakdown = computeSportBreakdown(state.records, state.profile, 28);
   const sleep = computeSleepAnalytics(state.records, state.profile.sleepTargetMinutes);
   const body = computeBodyAnalytics(state.records, state.profile);
   const attribution = computeLagAttribution(state.records);
@@ -165,6 +173,7 @@ export function computeFullAnalyticsBundle(state: VaultState) {
     srpeTrack,
     pmcTrack,
     zones,
+    sportBreakdown,
     sleep,
     body,
     attribution,

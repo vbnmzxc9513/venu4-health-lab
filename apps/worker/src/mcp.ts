@@ -85,6 +85,7 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
         loadTrackA_sRPE: latestSrpe,
         loadTrackB_aerobicPMC: latestPmc,
         aerobicZones: b.zones,
+        sportBreakdown: b.sportBreakdown,
         body: b.body,
         dayFlags: latestRec?.dayFlags ?? null,
         sources: latestRec?.sources ?? [],
@@ -98,7 +99,7 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
     name: 'get_trends',
     requiredScope: 'health:read',
     description:
-      'Read multi-day time series (7..180 days) including ln(rMSSD)/RHR/CV%, Track A sRPE-TL Uncoupled ACWR, Track B aerobic hrTSS PMC, sleep debt, and body EWMA/NEAT.',
+      'Read multi-day time series (7..180 days) including ln(rMSSD)/RHR/CV%, Track A sRPE-TL Uncoupled ACWR, Track B aerobic hrTSS PMC, tri-sport breakdown (running/badminton/strength), sleep debt, and body EWMA/NEAT.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -117,6 +118,7 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
         srpeTrack: b.srpeTrack.slice(-parsed.days),
         pmcTrack: b.pmcTrack.slice(-parsed.days),
         aerobicZones: b.zones,
+        sportBreakdown: b.sportBreakdown,
         sleep: b.sleep,
         body: b.body,
       };
@@ -262,7 +264,8 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
   {
     name: 'log_workout_context',
     requiredScope: 'health:write',
-    description: 'Attach full 0-10 Foster sRPE and optional joint pain flag to a specific workout activity.',
+    description:
+      'Attach full 0-10 Foster sRPE, optional strength training metadata (muscleGroups, RIR 0..5, totalSets), and optional joint pain flag to a specific workout activity (running, badminton/racket, strength, etc.).',
     inputSchema: {
       type: 'object',
       required: ['activityId', 'date', 'durationMinutes', 'srpe', 'modality'],
@@ -271,7 +274,14 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
         date: { type: 'string' },
         durationMinutes: { type: 'number' },
         srpe: { type: 'number', minimum: 0, maximum: 10 },
-        modality: { type: 'string', enum: ['strength', 'aerobic', 'mixed'] },
+        modality: { type: 'string', enum: ['strength', 'aerobic', 'racket', 'mixed'] },
+        muscleGroups: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Strength muscle groups trained (e.g. 下肢, 胸/推, 背/拉, 肩/手臂, 核心)',
+        },
+        rir: { type: 'number', minimum: 0, maximum: 5, description: 'Strength Reps in Reserve (0..5)' },
+        totalSets: { type: 'number', minimum: 1, maximum: 200, description: 'Strength working sets count' },
         painLocation: { type: 'string' },
         painSeverity: { type: 'number', minimum: 0, maximum: 10 },
         sourceAgent: { type: 'string', enum: ['gpt', 'gemini', 'muse', 'web_ui'] },
@@ -284,6 +294,9 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
         durationMinutes: args.durationMinutes,
         srpe: args.srpe,
         modality: args.modality,
+        muscleGroups: args.muscleGroups,
+        rir: args.rir,
+        totalSets: args.totalSets,
         painFlag:
           args.painLocation && args.painSeverity !== undefined
             ? { location: args.painLocation, severity: args.painSeverity }

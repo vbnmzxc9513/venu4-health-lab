@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  formatPaceMinSec,
   getTodayInTimezone,
   isEffectiveValidNight,
   shiftIsoDate,
@@ -7,6 +8,7 @@ import {
   type ExpertProtocolId,
   type HealthEvent,
   type PhysiologyProfile,
+  type WorkoutSummary,
 } from '@venu4/shared';
 import {
   buildLocalBundle,
@@ -28,6 +30,8 @@ import { Sparkline } from './components/Sparkline';
 
 type TabId = 'today' | 'trends' | 'agent' | 'logbook';
 
+const STRENGTH_MUSCLE_GROUPS = ['下肢', '胸/推', '背/拉', '肩/手臂', '核心'] as const;
+
 export default function App() {
   const [bundle, setBundle] = useState<DashboardBundle | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -44,15 +48,49 @@ export default function App() {
     localBehaviors: Array<{ behaviorDate: string; tag: string }>;
   } | null>(null);
 
-  // Local Hooper + Activity-bound sRPE + Joint Pain state
+  // Local Hooper + Activity-bound sRPE + Strength Metadata + Joint Pain state
   const [hooper, setHooper] = useState({ sleep: 3, stress: 4, fatigue: 3, doms: 3 });
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [selectedActivityId, setSelectedActivityId] = useState<string>('');
   const [srpe, setSrpe] = useState(6);
+  const [muscleGroups, setMuscleGroups] = useState<string[]>([]);
+  const [rir, setRir] = useState<number>(2);
+  const [totalSetsInput, setTotalSetsInput] = useState<string>('');
   const [hasPain, setHasPain] = useState(false);
   const [painLocation, setPainLocation] = useState('');
   const [painSeverity, setPainSeverity] = useState(3);
   const [workoutSavedMsg, setWorkoutSavedMsg] = useState(false);
+
+  const hydrateWorkoutForm = (w: WorkoutSummary, data: DashboardBundle) => {
+    setSelectedActivityId(w.id);
+    const existingCtx = data.records
+      .slice(-3)
+      .flatMap((r) => r.workoutContexts)
+      .find((c) => c.activityId === w.id);
+    if (existingCtx) {
+      setSrpe(existingCtx.srpe);
+      setMuscleGroups(existingCtx.muscleGroups ?? []);
+      setRir(existingCtx.rir ?? 2);
+      setTotalSetsInput(
+        existingCtx.totalSets !== undefined
+          ? String(existingCtx.totalSets)
+          : w.totalSets !== undefined
+            ? String(w.totalSets)
+            : ''
+      );
+      setHasPain(Boolean(existingCtx.painFlag));
+      setPainLocation(existingCtx.painFlag?.location ?? '');
+      setPainSeverity(existingCtx.painFlag?.severity ?? 3);
+    } else {
+      setSrpe(w.type === 'badminton' ? 7 : w.type === 'strength' ? 7 : 5);
+      setMuscleGroups([]);
+      setRir(2);
+      setTotalSetsInput(w.totalSets !== undefined ? String(w.totalSets) : '');
+      setHasPain(false);
+      setPainLocation('');
+      setPainSeverity(3);
+    }
+  };
 
   const hydrateUiFromBundle = (data: DashboardBundle) => {
     setBundle(data);
@@ -67,17 +105,16 @@ export default function App() {
       });
     }
     setSelectedTags(latest?.behaviors.map((b) => b.tag) ?? []);
-    const recentWorkouts = [
-      ...(data.records[data.records.length - 1]?.garmin.workouts ?? []),
-      ...(data.records[data.records.length - 2]?.garmin.workouts ?? []),
-    ];
-    if (recentWorkouts[0]) {
-      setSelectedActivityId(recentWorkouts[0].id);
-      const existingCtx = data.records
-        .slice(-2)
-        .flatMap((r) => r.workoutContexts)
-        .find((c) => c.activityId === recentWorkouts[0]!.id);
-      if (existingCtx) setSrpe(existingCtx.srpe);
+    const recentWorkouts = data.records
+      .slice(-3)
+      .reverse()
+      .flatMap((r) => r.garmin.workouts);
+    const firstPending = data.sportBreakdown?.pendingSrpeWorkouts[0];
+    const targetWorkout =
+      (firstPending && recentWorkouts.find((w) => w.id === firstPending.activityId)) ??
+      recentWorkouts[0];
+    if (targetWorkout) {
+      hydrateWorkoutForm(targetWorkout, data);
     }
   };
 
@@ -147,10 +184,11 @@ export default function App() {
   const latestSrpe = bundle.srpeTrack[bundle.srpeTrack.length - 1] ?? null;
   const activeExp = bundle.experiments.find((e) => e.status === 'active');
 
-  const recentWorkouts = [
-    ...(latestRec?.garmin.workouts ?? []),
-    ...(prevRec?.garmin.workouts ?? []),
-  ];
+  const recent3Records = bundle.records.slice(-3);
+  const recentWorkouts = [...recent3Records].reverse().flatMap((r) => r.garmin.workouts);
+  const loggedWorkoutIds = new Set(
+    recent3Records.flatMap((r) => r.workoutContexts.map((c) => c.activityId))
+  );
   const activeWorkout =
     recentWorkouts.find((w) => w.id === selectedActivityId) ?? recentWorkouts[0] ?? null;
 
@@ -315,12 +353,27 @@ export default function App() {
 
   const handleSaveWorkoutSrpe = async () => {
     if (!activeWorkout) return;
-    const modality: 'strength' | 'aerobic' | 'mixed' =
+    const modality: 'strength' | 'aerobic' | 'racket' | 'mixed' =
       activeWorkout.type === 'strength'
         ? 'strength'
-        : activeWorkout.isAerobicEndurance
-          ? 'aerobic'
-          : 'mixed';
+        : activeWorkout.type === 'badminton'
+          ? 'racket'
+          : activeWorkout.isAerobicEndurance
+            ? 'aerobic'
+            : 'mixed';
+    const parsedSets =
+      modality === 'strength' && totalSetsInput.trim()
+        ? Math.max(1, Math.min(200, Math.round(Number(totalSetsInput))))
+        : undefined;
+    const validSets = parsedSets && Number.isFinite(parsedSets) ? parsedSets : undefined;
+    const strengthMeta =
+      modality === 'strength'
+        ? {
+            muscleGroups: muscleGroups.length > 0 ? muscleGroups : undefined,
+            rir,
+            totalSets: validSets,
+          }
+        : {};
     const painFlag =
       hasPain && painLocation.trim()
         ? { location: painLocation.trim(), severity: painSeverity }
@@ -334,6 +387,7 @@ export default function App() {
           durationMinutes: activeWorkout.durationMinutes,
           srpe,
           modality,
+          ...strengthMeta,
           painFlag,
         }),
       (d) => {
@@ -345,6 +399,7 @@ export default function App() {
           durationMinutes: activeWorkout.durationMinutes,
           srpe,
           modality,
+          ...strengthMeta,
           painFlag,
           writtenBy: 'web_ui' as const,
           updatedAt: new Date().toISOString(),
@@ -795,6 +850,13 @@ export default function App() {
                   </div>
                 )}
 
+                {bundle.sportBreakdown?.lowerBodyOverlapWarning && (
+                  <div className="p-3 rounded-xl bg-[var(--warning)]/10 border border-[var(--warning)] text-xs text-[var(--fg)]">
+                    <strong>⚠ 下肢負荷重疊提醒：</strong>
+                    <span>{bundle.sportBreakdown.lowerBodyOverlapWarning}</span>
+                  </div>
+                )}
+
                 <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden">
                   <button
                     type="button"
@@ -806,6 +868,11 @@ export default function App() {
                       <span className="px-2 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] tabular-nums">
                         {latestRec?.hooper ? `${latestRec.hooper.total}/28 · ${latestRec.hooper.writtenBy}` : '尚未打卡'}
                       </span>
+                      {bundle.sportBreakdown && bundle.sportBreakdown.pendingSrpeWorkouts.length > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--warning)]/15 text-[var(--warning)] font-semibold tabular-nums">
+                          ⚡ 尚有 {bundle.sportBreakdown.pendingSrpeWorkouts.length} 筆運動未補填 sRPE
+                        </span>
+                      )}
                     </div>
                     <span className="text-xs text-[var(--primary)] font-medium">{hooperOpen ? '收折 ▲' : '展開打卡 ▾'}</span>
                   </button>
@@ -888,10 +955,10 @@ export default function App() {
                         </button>
                       </div>
 
-                      {/* Activity-Bound sRPE & Joint Pain Form */}
+                      {/* Activity-Bound sRPE, Tri-Sport Metadata & Joint Pain Form */}
                       <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <strong>活動綁定 sRPE（完整 0–10 · 支援一日多練）</strong>
+                          <strong>活動綁定 sRPE（完整 0–10 · 跑步 / 羽球 / 重訓）</strong>
                           {activeWorkout && (
                             <span className="font-mono text-[var(--primary)] font-semibold tabular-nums">
                               負荷 = {srpe * activeWorkout.durationMinutes} AU
@@ -902,20 +969,73 @@ export default function App() {
                         {recentWorkouts.length > 0 && activeWorkout ? (
                           <>
                             <div className="flex flex-wrap gap-1.5">
-                              {recentWorkouts.map((w) => (
-                                <button
-                                  key={w.id}
-                                  type="button"
-                                  onClick={() => setSelectedActivityId(w.id)}
-                                  className={`px-2.5 py-1.5 rounded-lg border cursor-pointer ${
-                                    activeWorkout.id === w.id
-                                      ? 'bg-[var(--secondary)] text-[var(--secondary-fg)] border-[var(--primary)] font-medium'
-                                      : 'bg-[var(--card)] border-[var(--border)] text-[var(--muted)]'
-                                  }`}
-                                >
-                                  {w.date.slice(5)} · {w.name} ({w.durationMinutes}m)
-                                </button>
-                              ))}
+                              {recentWorkouts.map((w) => {
+                                const isLogged = loggedWorkoutIds.has(w.id);
+                                const icon =
+                                  w.type === 'running'
+                                    ? '🏃'
+                                    : w.type === 'badminton'
+                                      ? '🏸'
+                                      : w.type === 'strength'
+                                        ? '🏋️'
+                                        : '⚡';
+                                return (
+                                  <button
+                                    key={w.id}
+                                    type="button"
+                                    onClick={() => hydrateWorkoutForm(w, bundle)}
+                                    className={`px-2.5 py-1.5 rounded-lg border cursor-pointer ${
+                                      activeWorkout.id === w.id
+                                        ? 'bg-[var(--secondary)] text-[var(--secondary-fg)] border-[var(--primary)] font-medium'
+                                        : 'bg-[var(--card)] border-[var(--border)] text-[var(--muted)]'
+                                    }`}
+                                  >
+                                    {icon} {w.date.slice(5)} · {w.name} ({w.durationMinutes}m){' '}
+                                    <span className={isLogged ? 'text-[var(--success)]' : 'text-[var(--warning)]'}>
+                                      {isLogged ? '✓' : '·待填'}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            {/* Quick objective sport telemetry preview for selected workout */}
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--muted)] px-1">
+                              {activeWorkout.type === 'running' && (
+                                <>
+                                  {activeWorkout.distanceMeters && (
+                                    <span>距離 {(activeWorkout.distanceMeters / 1000).toFixed(1)} km</span>
+                                  )}
+                                  {activeWorkout.avgPaceSecPerKm && (
+                                    <span>· 均配速 {formatPaceMinSec(activeWorkout.avgPaceSecPerKm)}</span>
+                                  )}
+                                  {activeWorkout.avgHr && <span>· 均心率 {activeWorkout.avgHr} bpm</span>}
+                                  {activeWorkout.aerobicTe !== undefined && (
+                                    <span>· 有氧 TE {activeWorkout.aerobicTe}</span>
+                                  )}
+                                </>
+                              )}
+                              {activeWorkout.type === 'badminton' && (
+                                <>
+                                  <span>羽球採 Track A (sRPE) 為主，不汙染純耐力 PMC</span>
+                                  {activeWorkout.avgHr && (
+                                    <span>
+                                      · 心率 {activeWorkout.avgHr}
+                                      {activeWorkout.maxHr ? `/${activeWorkout.maxHr}` : ''} bpm
+                                    </span>
+                                  )}
+                                  {activeWorkout.anaerobicTe !== undefined && (
+                                    <span>· 無氧 TE {activeWorkout.anaerobicTe}</span>
+                                  )}
+                                </>
+                              )}
+                              {activeWorkout.type === 'strength' && (
+                                <>
+                                  <span>重訓採 Track A (sRPE) ＋ 肌群 / RIR / 組數追蹤</span>
+                                  {activeWorkout.totalSets && <span>· 錶計 {activeWorkout.totalSets} 組</span>}
+                                  {activeWorkout.avgHr && <span>· 均心率 {activeWorkout.avgHr} bpm</span>}
+                                </>
+                              )}
                             </div>
 
                             <div className="grid grid-cols-11 gap-1">
@@ -934,6 +1054,71 @@ export default function App() {
                                 </button>
                               ))}
                             </div>
+
+                            {/* Strength-specific metadata: Muscle Groups, RIR (0-5), Working Sets */}
+                            {activeWorkout.type === 'strength' && (
+                              <div className="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)] space-y-2.5">
+                                <div className="space-y-1.5">
+                                  <div className="font-medium text-[var(--fg)]">重訓肌群（可複選 · 連動 72h 下肢重疊警示）</div>
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {STRENGTH_MUSCLE_GROUPS.map((mg) => {
+                                      const picked = muscleGroups.includes(mg);
+                                      return (
+                                        <button
+                                          key={mg}
+                                          type="button"
+                                          onClick={() =>
+                                            setMuscleGroups((prev) =>
+                                              prev.includes(mg) ? prev.filter((x) => x !== mg) : [...prev, mg]
+                                            )
+                                          }
+                                          className={`px-2.5 py-1.5 rounded-full border cursor-pointer ${
+                                            picked
+                                              ? 'bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-medium'
+                                              : 'bg-[var(--bg)] text-[var(--muted)] border-[var(--border)]'
+                                          }`}
+                                        >
+                                          {mg}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                  <div className="space-y-1">
+                                    <div className="text-[var(--muted)]">保留次數 RIR（0 力竭 ↔ 5 輕鬆）</div>
+                                    <div className="grid grid-cols-6 gap-1">
+                                      {[0, 1, 2, 3, 4, 5].map((v) => (
+                                        <button
+                                          key={v}
+                                          type="button"
+                                          onClick={() => setRir(v)}
+                                          className={`h-8 rounded font-mono border cursor-pointer ${
+                                            rir === v
+                                              ? 'bg-[var(--primary)] text-[var(--primary-fg)] border-[var(--primary)] font-bold'
+                                              : 'bg-[var(--bg)] border-[var(--border)]'
+                                          }`}
+                                        >
+                                          {v}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                  <label className="space-y-1 block">
+                                    <span className="text-[var(--muted)] block">有效工作組數（sets）</span>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={200}
+                                      placeholder="例如 18"
+                                      value={totalSetsInput}
+                                      onChange={(e) => setTotalSetsInput(e.target.value)}
+                                      className="w-full h-8 px-2.5 rounded bg-[var(--bg)] border border-[var(--border)] font-mono"
+                                    />
+                                  </label>
+                                </div>
+                              </div>
+                            )}
 
                             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                               <label className="flex items-center gap-2 cursor-pointer text-[var(--muted)]">
@@ -977,7 +1162,7 @@ export default function App() {
                             )}
                           </>
                         ) : (
-                          <div className="text-[var(--muted)]">近兩日尚未同步到運動紀錄（休息日）。</div>
+                          <div className="text-[var(--muted)]">近三日尚未同步到運動紀錄（休息日）。</div>
                         )}
                       </div>
                     </div>

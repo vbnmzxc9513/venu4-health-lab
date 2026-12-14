@@ -351,4 +351,178 @@ describe('v0.4.0 Architecture Hardening: Failure Injection, Multi-Source Merge, 
     const bundle = await svc.computeDashboardBundle();
     expect(bundle.syncStatus.lastGarminError).toContain('診斷 Garmin API');
   });
+
+  it('v0.6.0: parses Garmin badminton/running/strength telemetry and logs racket & strength metadata via MCP', async () => {
+    const { GarminPersonalApiClient } = await import('../src/garmin.js');
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/personal-api-key/token')) {
+        return new Response(JSON.stringify({ access_token: 'mock-bearer' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/activitylist-service/')) {
+        return new Response(
+          JSON.stringify([
+            {
+              activityId: 901,
+              activityName: '晚間羽球雙打',
+              startTimeLocal: '2026-12-13 19:30:00',
+              activityType: { typeKey: 'badminton' },
+              duration: 5400,
+              averageHR: 152,
+              maxHR: 179,
+              anaerobicTrainingEffect: 3.3,
+              hrTimeInZone_1: 300,
+              hrTimeInZone_2: 1200,
+              hrTimeInZone_3: 1800,
+              hrTimeInZone_4: 1500,
+              hrTimeInZone_5: 600,
+            },
+            {
+              activityId: 902,
+              activityName: '輕鬆慢跑',
+              startTimeLocal: '2026-12-14 07:00:00',
+              activityType: { typeKey: 'running' },
+              duration: 2400,
+              distance: 7500,
+              averageHR: 144,
+              aerobicTrainingEffect: 3.1,
+            },
+            {
+              activityId: 903,
+              activityName: '下肢肌力重訓',
+              startTimeLocal: '2026-12-14 18:00:00',
+              activityType: { typeKey: 'strength_training' },
+              duration: 3300,
+              averageHR: 118,
+              totalSets: 18,
+              totalReps: 144,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const client = new GarminPersonalApiClient('test-key', 'https://garmin.mock', undefined, {
+        retryBaseDelayMs: 0,
+      });
+      const fetched = await client.fetchRangeDetailed('2026-12-13', '2026-12-14');
+      const d13 = fetched.metrics.find((m) => m.date === '2026-12-13')!;
+      const d14 = fetched.metrics.find((m) => m.date === '2026-12-14')!;
+
+      const badminton = d13.workouts.find((w) => w.id === '901')!;
+      expect(badminton.type).toBe('badminton');
+      expect(badminton.isAerobicEndurance).toBe(false);
+      expect(badminton.anaerobicTe).toBe(3.3);
+
+      const run = d14.workouts.find((w) => w.id === '902')!;
+      expect(run.type).toBe('running');
+      expect(run.isAerobicEndurance).toBe(true);
+      expect(run.distanceMeters).toBe(7500);
+      expect(run.avgPaceSecPerKm).toBe(320); // 2400s / 7.5km = 320 s/km (5:20/km)
+      expect(run.aerobicTe).toBe(3.1);
+
+      const str = d14.workouts.find((w) => w.id === '903')!;
+      expect(str.type).toBe('strength');
+      expect(str.isAerobicEndurance).toBe(false);
+      expect(str.totalSets).toBe(18);
+      expect(str.totalReps).toBe(144);
+
+      const svc = new VaultService(new InMemoryVaultRepository());
+      await svc.upsertGarminMetrics(fetched.metrics);
+
+      // Log badminton sRPE (modality=racket) & strength sRPE with muscleGroups/RIR/totalSets via MCP
+      await handleMcpJsonRpc(
+        {
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: {
+            name: 'log_workout_context',
+            arguments: {
+              activityId: '901',
+              date: '2026-12-13',
+              durationMinutes: 90,
+              srpe: 8,
+              modality: 'racket',
+            },
+          },
+        },
+        svc,
+        null
+      );
+
+      await handleMcpJsonRpc(
+        {
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: {
+            name: 'log_workout_context',
+            arguments: {
+              activityId: '903',
+              date: '2026-12-14',
+              durationMinutes: 55,
+              srpe: 7,
+              modality: 'strength',
+              muscleGroups: ['下肢', '核心'],
+              rir: 2,
+              totalSets: 20,
+            },
+          },
+        },
+        svc,
+        null
+      );
+
+      const briefing = await handleMcpJsonRpc(
+        {
+          jsonrpc: '2.0',
+          id: 12,
+          method: 'tools/call',
+          params: { name: 'get_today_briefing', arguments: {} },
+        },
+        svc,
+        null
+      );
+      const text = (briefing.body as { result: { content: Array<{ text: string }> } }).result
+        .content[0]!.text;
+      const parsed = JSON.parse(text) as {
+        sportBreakdown: {
+          running: { sessions: number; totalDistanceKm: number; efficiencyFactor: number };
+          badminton: { sessions: number; highIntensityZ45Minutes: number; srpeTotalAu: number };
+          strength: { sessions: number; avgRir: number; recentMuscleGroups72h: string[] };
+          pendingSrpeWorkouts: Array<{ activityId: string }>;
+          lowerBodyOverlapWarning: string | null;
+        };
+      };
+
+      expect(parsed.sportBreakdown.running.sessions).toBe(1);
+      expect(parsed.sportBreakdown.running.totalDistanceKm).toBe(7.5);
+      expect(parsed.sportBreakdown.running.efficiencyFactor).toBeGreaterThan(1.0);
+      expect(parsed.sportBreakdown.badminton.sessions).toBe(1);
+      expect(parsed.sportBreakdown.badminton.highIntensityZ45Minutes).toBe(35);
+      expect(parsed.sportBreakdown.badminton.srpeTotalAu).toBe(720);
+      expect(parsed.sportBreakdown.strength.sessions).toBe(1);
+      expect(parsed.sportBreakdown.strength.avgRir).toBe(2);
+      expect(parsed.sportBreakdown.strength.recentMuscleGroups72h).toEqual(
+        expect.arrayContaining(['下肢', '核心'])
+      );
+      // Run 902 has no sRPE yet -> flagged in pendingSrpeWorkouts
+      expect(parsed.sportBreakdown.pendingSrpeWorkouts.map((w) => w.activityId)).toEqual(['902']);
+      // Lower-body strength + badminton/running within 72h -> warning triggers
+      expect(parsed.sportBreakdown.lowerBodyOverlapWarning).toContain('下肢重訓');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

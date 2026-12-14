@@ -10,9 +10,11 @@ import {
   computeHrvSeries,
   computeLagAttribution,
   computeSleepAnalytics,
+  computeSportBreakdown,
   computeSrpeLoadTrack,
   DEFAULT_PROFILE,
   evaluateClinicalRedFlags,
+  formatPaceMinSec,
   generateDemoDataset,
   toLnRmssd,
 } from '../src/index.js';
@@ -185,5 +187,71 @@ describe('@venu4/shared sports-science analytics engine (v3 invariants)', () => 
     expect(manualPrompt).toContain('軌道 A (全身 sRPE-TL)');
     expect(manualPrompt).toContain('軌道 B (有氧 hrTSS PMC)');
     expect(manualPrompt).not.toContain('save_ai_review()');
+  });
+
+  it('v0.6.0: computes tri-sport breakdown (Running EF/pace, Badminton Z4-5 without Track B leak, Strength sets/RIR/72h overlap)', () => {
+    const { records, profile, reviews, experiments } = generateDemoDataset(65);
+    const pmcTrack = computeAerobicPmcTrack(records, profile);
+    const breakdown = computeSportBreakdown(records, profile, 28);
+
+    // Running has distance, pace & aerobic EF
+    expect(breakdown.running.sessions).toBeGreaterThanOrEqual(4);
+    expect(breakdown.running.totalDistanceKm).toBeGreaterThan(20);
+    expect(breakdown.running.avgPaceSecPerKm).not.toBeNull();
+    expect(formatPaceMinSec(breakdown.running.avgPaceSecPerKm)).toMatch(/^\d+:\d{2} \/km$/);
+    expect(breakdown.running.efficiencyFactor).toBeGreaterThan(0.8);
+
+    // Badminton is tracked in breakdown (Z4-5 & anaerobicTe) and strictly excluded from Track B hrTSS PMC
+    expect(breakdown.badminton.sessions).toBeGreaterThanOrEqual(3);
+    expect(breakdown.badminton.highIntensityZ45Minutes).toBeGreaterThan(0);
+    expect(breakdown.badminton.avgAnaerobicTe).toBeGreaterThan(2.0);
+    const badmintonOnlyDay = records.find(
+      (r) =>
+        r.garmin.workouts.length === 1 && r.garmin.workouts[0]!.type === 'badminton'
+    )!;
+    expect(badmintonOnlyDay).toBeDefined();
+    expect(pmcTrack.find((p) => p.date === badmintonOnlyDay.date)!.dailyHrTss).toBe(0);
+
+    // Strength has weekly working sets & RIR
+    expect(breakdown.strength.sessions).toBeGreaterThanOrEqual(4);
+    expect(breakdown.strength.weeklySets).toBeGreaterThan(10);
+    expect(breakdown.strength.avgRir).not.toBeNull();
+
+    // Manual prompt renders tri-sport lines when sportBreakdown is passed
+    const hrvSeries = computeHrvSeries(records);
+    const srpeTrack = computeSrpeLoadTrack(records);
+    const zones = computeAerobicZoneDistribution(records);
+    const sleep = computeSleepAnalytics(records, DEFAULT_PROFILE.sleepTargetMinutes);
+    const body = computeBodyAnalytics(records, profile);
+    const readiness = computeDailyReadiness({
+      records,
+      hrvSeries,
+      srpeTrack,
+      sleep,
+      body,
+      profile,
+      healthEvents: [],
+    });
+
+    const triPrompt = buildExpertPrompt({
+      protocol: 'pmc',
+      mode: 'manual',
+      includePreviousConstraints: false,
+      requestMcpWriteBack: false,
+      latestRecord: records[records.length - 1]!,
+      latestHrv: hrvSeries[hrvSeries.length - 1]!,
+      readiness,
+      latestSrpe: srpeTrack[srpeTrack.length - 1]!,
+      latestPmc: pmcTrack[pmcTrack.length - 1]!,
+      zones,
+      sleep,
+      body,
+      sportBreakdown: breakdown,
+      recentReviews: reviews,
+      activeExperiments: experiments,
+    });
+    expect(triPrompt).toContain('跑步（近 28 天）');
+    expect(triPrompt).toContain('羽球（近 28 天）');
+    expect(triPrompt).toContain('重訓（近 28 天）');
   });
 });

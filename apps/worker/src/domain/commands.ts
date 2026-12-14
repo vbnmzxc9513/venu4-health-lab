@@ -349,11 +349,17 @@ export class VaultService {
     if (idx >= 0) rec.workoutContexts[idx] = full;
     else rec.workoutContexts.push(full);
 
+    const extraParts: string[] = [];
+    if (ctx.totalSets) extraParts.push(`${ctx.totalSets}組`);
+    if (typeof ctx.rir === 'number') extraParts.push(`RIR ${ctx.rir}`);
+    if (ctx.muscleGroups?.length) extraParts.push(ctx.muscleGroups.join('/'));
+    const extraStr = extraParts.length > 0 ? ` [${extraParts.join(' · ')}]` : '';
+
     const audit = this.pushAudit(state, {
       writtenBy: ctx.writtenBy,
       tool: 'log_workout_context',
       targetPath: `monthly/${ctx.date.slice(0, 7)}.json`,
-      diffSummary: `記錄活動 ${ctx.activityId} sRPE=${ctx.srpe}/10 (${ctx.srpe * ctx.durationMinutes} AU)`,
+      diffSummary: `記錄活動 ${ctx.activityId} (${ctx.modality}) sRPE=${ctx.srpe}/10 (${ctx.srpe * ctx.durationMinutes} AU)${extraStr}`,
       previousSnapshot: prevSnapshot,
     });
 

@@ -46,7 +46,10 @@ export const WorkoutContextInputSchema = z.object({
   date: IsoDateSchema,
   durationMinutes: z.number().int().min(1).max(1440),
   srpe: z.number().int().min(0).max(10),
-  modality: z.enum(['strength', 'aerobic', 'mixed']),
+  modality: z.enum(['strength', 'aerobic', 'racket', 'mixed']),
+  muscleGroups: z.array(z.string().min(1).max(40)).max(10).optional(),
+  rir: z.number().int().min(0).max(5).optional(),
+  totalSets: z.number().int().min(1).max(200).optional(),
   painFlag: z
     .object({
       location: z.string().min(1).max(80),
@@ -124,12 +127,15 @@ export const ProfilePatchSchema = z.object({
 export const HealthConnectWorkoutSchema = z.object({
   id: z.string().min(1).max(120),
   name: z.string().min(1).max(120),
-  type: z.enum(['running', 'cycling', 'swimming', 'strength', 'walking', 'hiit', 'other']),
+  type: z.enum(['running', 'badminton', 'cycling', 'swimming', 'strength', 'walking', 'hiit', 'other']),
   durationMinutes: z.number().min(1).max(1440),
+  distanceMeters: z.number().min(0).max(500000).optional(),
   avgHr: z.number().min(30).max(240).optional(),
   maxHr: z.number().min(30).max(240).optional(),
   activeCalories: z.number().min(0).max(10000).optional(),
   steps: z.number().min(0).max(200000).optional(),
+  totalSets: z.number().int().min(1).max(200).optional(),
+  totalReps: z.number().int().min(1).max(5000).optional(),
 });
 
 export const HealthConnectDailySchema = z.object({

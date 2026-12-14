@@ -53,6 +53,7 @@ export function AgentHub({ bundle, initialProtocol = 'daily', onSaveManualReview
           zones: bundle.zones,
           sleep: bundle.sleep,
           body: bundle.body,
+          sportBreakdown: bundle.sportBreakdown,
           recentReviews: bundle.reviews,
           activeExperiments: bundle.experiments,
         })
@@ -83,7 +84,9 @@ export function AgentHub({ bundle, initialProtocol = 'daily', onSaveManualReview
             <span className="inline-block w-2 h-2 rounded-full bg-[var(--success)]" />
             <strong className="text-sm">Remote MCP 中樞（ChatGPT / Meta Muse / Gemini）</strong>
             <span className="text-[var(--muted)]">
-              {bundle.storageMode === 'google_drive' ? 'Google Drive 連線中' : '本地示範模式'}
+              {bundle.storageMode === 'google_drive' || bundle.storageMode === 'google_drive_do'
+                ? 'Google Drive 連線中'
+                : '本地示範模式'}
             </span>
           </div>
           <span className="text-[var(--primary)] font-medium">{mcpOpen ? '收折 ▲' : '展開設定與寫入稽核 ▾'}</span>

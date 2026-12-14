@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { formatPaceMinSec } from '@venu4/shared';
 import type { DashboardBundle } from '../api';
 
 export type AnalyticsSubView = 'autonomic' | 'pmc' | 'sleep' | 'lag' | 'body';
@@ -457,89 +458,240 @@ export function AnalyticsView({ bundle, subView, onChangeSubView, onSaveBodyPuls
       )}
 
       {subView === 'pmc' && (
-        <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold">嚴格雙軌負荷管理（不混算 sRPE-AU 與 hrTSS）</h3>
-              <p className="text-xs text-[var(--muted)]">全身內在負荷（重訓＋有氧）vs 純有氧心血管 PMC</p>
+        <div className="space-y-4">
+          <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold">嚴格雙軌負荷管理（不混算 sRPE-AU 與 hrTSS）</h3>
+                <p className="text-xs text-[var(--muted)]">全身內在負荷（重訓＋羽球＋跑步）vs 純耐力有氧心血管 PMC</p>
+              </div>
+              <div className="flex items-center gap-1 bg-[var(--bg)] border border-[var(--border)] rounded-lg p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setLoadTrack('srpe')}
+                  className={`px-2.5 py-1.5 rounded-md cursor-pointer ${
+                    loadTrack === 'srpe' ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-medium' : 'text-[var(--muted)]'
+                  }`}
+                >
+                  軌道 A：全身 sRPE-TL
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLoadTrack('aerobic')}
+                  className={`px-2.5 py-1.5 rounded-md cursor-pointer ${
+                    loadTrack === 'aerobic' ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-medium' : 'text-[var(--muted)]'
+                  }`}
+                >
+                  軌道 B：有氧 hrTSS PMC
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-1 bg-[var(--bg)] border border-[var(--border)] rounded-lg p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setLoadTrack('srpe')}
-                className={`px-2.5 py-1.5 rounded-md cursor-pointer ${
-                  loadTrack === 'srpe' ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-medium' : 'text-[var(--muted)]'
-                }`}
-              >
-                軌道 A：全身 sRPE-TL
-              </button>
-              <button
-                type="button"
-                onClick={() => setLoadTrack('aerobic')}
-                className={`px-2.5 py-1.5 rounded-md cursor-pointer ${
-                  loadTrack === 'aerobic' ? 'bg-[var(--primary)] text-[var(--primary-fg)] font-medium' : 'text-[var(--muted)]'
-                }`}
-              >
-                軌道 B：有氧 hrTSS PMC
-              </button>
-            </div>
+
+            {loadTrack === 'srpe' ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
+                    <div className="text-[var(--muted)]">Uncoupled EWMA-ACWR</div>
+                    <div className="text-lg font-bold tabular-nums mt-0.5">
+                      {latestSrpe.uncoupledAcwr !== null ? latestSrpe.uncoupledAcwr.toFixed(2) : '護欄中'}
+                    </div>
+                    <div className="text-[var(--muted)] mt-0.5">
+                      {latestSrpe.acwrGuardedReason ?? '甜蜜帶 0.8–1.3（>1.5 警戒）'}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
+                    <div className="text-[var(--muted)]">本週總負荷 / 週增幅</div>
+                    <div className="text-lg font-bold tabular-nums mt-0.5">
+                      {latestSrpe.weeklyTotalAu} AU{' '}
+                      {latestSrpe.weeklyChangePct !== null
+                        ? `(${latestSrpe.weeklyChangePct > 0 ? '+' : ''}${latestSrpe.weeklyChangePct.toFixed(1)}%)`
+                        : ''}
+                    </div>
+                    <div className="text-[var(--muted)] mt-0.5">安全增幅建議 ≤ 10–15% / 週</div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
+                    <div className="text-[var(--muted)]">Training Monotony (單調度)</div>
+                    <div className="text-lg font-bold tabular-nums mt-0.5">
+                      {latestSrpe.monotony !== null ? latestSrpe.monotony.toFixed(2) : '—'}
+                    </div>
+                    <div className="text-[var(--muted)] mt-0.5">&gt; 2.0 提示缺乏高低強度日節奏</div>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-xs font-semibold text-[var(--muted)]">Uncoupled EWMA-ACWR 走勢圖（近 {srpeSlice.length} 天）</div>
+                  {renderAcwrSvg()}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <span>CTL 體能 <strong>{latestPmc.ctl42d}</strong></span>
+                  <span>ATL 疲勞 <strong>{latestPmc.atl7d}</strong></span>
+                  <span>TSB 新鮮度 <strong>{latestPmc.tsb}</strong></span>
+                  <span>週 Ramp <strong>{latestPmc.rampRateWeekly ?? '—'}</strong></span>
+                </div>
+                {renderPmcSvg()}
+                <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-2 text-xs">
+                  <div className="flex justify-between font-medium">
+                    <span>三區間強度分佈（僅耐力有氧 · 週均 {bundle.zones.weeklyAvgHours}h）</span>
+                    <span className="tabular-nums">Z1–2 {bundle.zones.zone12Pct}% · Z3 {bundle.zones.zone3Pct}% · Z4–5 {bundle.zones.zone45Pct}%</span>
+                  </div>
+                  <div className="w-full h-3 rounded-full overflow-hidden flex bg-[var(--card)]">
+                    <div style={{ width: `${bundle.zones.zone12Pct}%`, background: 'var(--chart-3)' }} />
+                    <div style={{ width: `${bundle.zones.zone3Pct}%`, background: 'var(--warning)' }} />
+                    <div style={{ width: `${bundle.zones.zone45Pct}%`, background: 'var(--error)' }} />
+                  </div>
+                  <p className="text-[var(--muted)]">{bundle.zones.note}</p>
+                </div>
+              </div>
+            )}
           </div>
 
-          {loadTrack === 'srpe' ? (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
-                  <div className="text-[var(--muted)]">Uncoupled EWMA-ACWR</div>
-                  <div className="text-lg font-bold tabular-nums mt-0.5">
-                    {latestSrpe.uncoupledAcwr !== null ? latestSrpe.uncoupledAcwr.toFixed(2) : '護欄中'}
-                  </div>
-                  <div className="text-[var(--muted)] mt-0.5">
-                    {latestSrpe.acwrGuardedReason ?? '甜蜜帶 0.8–1.3（>1.5 警戒）'}
-                  </div>
+          {/* Tri-Sport Specialty Breakdown (28d: Running / Badminton / Strength) */}
+          {bundle.sportBreakdown && (
+            <div className="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold">三項運動專項拆解（近 {bundle.sportBreakdown.windowDays} 天：跑步 / 羽球 / 重訓）</h3>
+                  <p className="text-xs text-[var(--muted)]">
+                    跑步納入有氧 EF 與 Track B；羽球與重訓走 Track A (sRPE) 避免干擾穩態有氧 PMC
+                  </p>
                 </div>
-                <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
-                  <div className="text-[var(--muted)]">本週總負荷 / 週增幅</div>
-                  <div className="text-lg font-bold tabular-nums mt-0.5">
-                    {latestSrpe.weeklyTotalAu} AU{' '}
-                    {latestSrpe.weeklyChangePct !== null
-                      ? `(${latestSrpe.weeklyChangePct > 0 ? '+' : ''}${latestSrpe.weeklyChangePct.toFixed(1)}%)`
-                      : ''}
-                  </div>
-                  <div className="text-[var(--muted)] mt-0.5">安全增幅建議 ≤ 10–15% / 週</div>
-                </div>
-                <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)]">
-                  <div className="text-[var(--muted)]">Training Monotony (單調度)</div>
-                  <div className="text-lg font-bold tabular-nums mt-0.5">
-                    {latestSrpe.monotony !== null ? latestSrpe.monotony.toFixed(2) : '—'}
-                  </div>
-                  <div className="text-[var(--muted)] mt-0.5">&gt; 2.0 提示缺乏高低強度日節奏</div>
-                </div>
+                {bundle.sportBreakdown.pendingSrpeWorkouts.length > 0 && (
+                  <span className="text-xs px-2.5 py-1 rounded-full bg-[var(--warning)]/15 text-[var(--warning)] font-medium">
+                    ⚡ 近 3 天有 {bundle.sportBreakdown.pendingSrpeWorkouts.length} 筆運動尚未補填 sRPE
+                  </span>
+                )}
               </div>
-              <div className="space-y-1">
-                <div className="text-xs font-semibold text-[var(--muted)]">Uncoupled EWMA-ACWR 走勢圖（近 {srpeSlice.length} 天）</div>
-                {renderAcwrSvg()}
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center gap-3 text-xs">
-                <span>CTL 體能 <strong>{latestPmc.ctl42d}</strong></span>
-                <span>ATL 疲勞 <strong>{latestPmc.atl7d}</strong></span>
-                <span>TSB 新鮮度 <strong>{latestPmc.tsb}</strong></span>
-                <span>週 Ramp <strong>{latestPmc.rampRateWeekly ?? '—'}</strong></span>
-              </div>
-              {renderPmcSvg()}
-              <div className="p-3 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-2 text-xs">
-                <div className="flex justify-between font-medium">
-                  <span>三區間強度分佈（僅耐力有氧 · 週均 {bundle.zones.weeklyAvgHours}h）</span>
-                  <span className="tabular-nums">Z1–2 {bundle.zones.zone12Pct}% · Z3 {bundle.zones.zone3Pct}% · Z4–5 {bundle.zones.zone45Pct}%</span>
+
+              {bundle.sportBreakdown.lowerBodyOverlapWarning && (
+                <div className="p-3 rounded-lg bg-[var(--warning)]/10 border border-[var(--warning)] text-xs text-[var(--fg)]">
+                  <strong>⚠ 下肢負荷重疊提醒：</strong>
+                  <span>{bundle.sportBreakdown.lowerBodyOverlapWarning}</span>
                 </div>
-                <div className="w-full h-3 rounded-full overflow-hidden flex bg-[var(--card)]">
-                  <div style={{ width: `${bundle.zones.zone12Pct}%`, background: 'var(--chart-3)' }} />
-                  <div style={{ width: `${bundle.zones.zone3Pct}%`, background: 'var(--warning)' }} />
-                  <div style={{ width: `${bundle.zones.zone45Pct}%`, background: 'var(--error)' }} />
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                {/* Running */}
+                <div className="p-3.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <strong className="text-sm">🏃 跑步（有氧核心）</strong>
+                    <span className="px-2 py-0.5 rounded bg-[var(--secondary)] text-[var(--secondary-fg)] tabular-nums">
+                      {bundle.sportBreakdown.running.sessions} 次
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div>
+                      <div className="text-[var(--muted)]">總里程 / 均配速</div>
+                      <div className="font-semibold tabular-nums mt-0.5">
+                        {bundle.sportBreakdown.running.totalDistanceKm} km · {formatPaceMinSec(bundle.sportBreakdown.running.avgPaceSecPerKm)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--muted)]">有氧效率 (EF)</div>
+                      <div className="font-semibold tabular-nums mt-0.5">
+                        {bundle.sportBreakdown.running.efficiencyFactor ?? '—'}
+                        {bundle.sportBreakdown.running.efTrendPct !== null && (
+                          <span
+                            className={`ml-1 ${
+                              bundle.sportBreakdown.running.efTrendPct >= 0 ? 'text-[var(--success)]' : 'text-[var(--warning)]'
+                            }`}
+                          >
+                            ({bundle.sportBreakdown.running.efTrendPct >= 0 ? '+' : ''}
+                            {bundle.sportBreakdown.running.efTrendPct}%)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--muted)]">均心率 / 有氧 TE</div>
+                      <div className="tabular-nums mt-0.5">
+                        {bundle.sportBreakdown.running.avgHr ?? '—'} bpm · TE {bundle.sportBreakdown.running.avgAerobicTe ?? '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--muted)]">sRPE 總負荷</div>
+                      <div className="tabular-nums mt-0.5">{bundle.sportBreakdown.running.srpeTotalAu} AU</div>
+                    </div>
+                  </div>
                 </div>
-                <p className="text-[var(--muted)]">{bundle.zones.note}</p>
+
+                {/* Badminton */}
+                <div className="p-3.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <strong className="text-sm">🏸 羽球（間歇衝擊）</strong>
+                    <span className="px-2 py-0.5 rounded bg-[var(--secondary)] text-[var(--secondary-fg)] tabular-nums">
+                      {bundle.sportBreakdown.badminton.sessions} 次 · {bundle.sportBreakdown.badminton.totalMinutes}m
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div>
+                      <div className="text-[var(--muted)]">均 / 峰值心率</div>
+                      <div className="font-semibold tabular-nums mt-0.5">
+                        {bundle.sportBreakdown.badminton.avgHr ?? '—'} / {bundle.sportBreakdown.badminton.peakHr ?? '—'} bpm
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--muted)]">Z4–Z5 高強度</div>
+                      <div className="font-semibold tabular-nums mt-0.5">
+                        {bundle.sportBreakdown.badminton.highIntensityZ45Minutes} 分鐘
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--muted)]">平均無氧 TE</div>
+                      <div className="tabular-nums mt-0.5">{bundle.sportBreakdown.badminton.avgAnaerobicTe ?? '—'}</div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--muted)]">sRPE 主負荷</div>
+                      <div className="tabular-nums mt-0.5">{bundle.sportBreakdown.badminton.srpeTotalAu} AU</div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Strength */}
+                <div className="p-3.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <strong className="text-sm">🏋️ 重訓（肌力/神經）</strong>
+                    <span className="px-2 py-0.5 rounded bg-[var(--secondary)] text-[var(--secondary-fg)] tabular-nums">
+                      {bundle.sportBreakdown.strength.sessions} 次
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <div>
+                      <div className="text-[var(--muted)]">週均有效組數</div>
+                      <div className="font-semibold tabular-nums mt-0.5">
+                        {bundle.sportBreakdown.strength.weeklySets} 組/週
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--muted)]">平均保留次數 (RIR)</div>
+                      <div className="font-semibold tabular-nums mt-0.5">
+                        {bundle.sportBreakdown.strength.avgRir !== null ? `RIR ${bundle.sportBreakdown.strength.avgRir}` : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--muted)]">sRPE 主負荷</div>
+                      <div className="tabular-nums mt-0.5">{bundle.sportBreakdown.strength.srpeTotalAu} AU</div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--muted)]">近 72h 訓練肌群</div>
+                      <div className="mt-0.5 flex flex-wrap gap-1">
+                        {bundle.sportBreakdown.strength.recentMuscleGroups72h.length > 0 ? (
+                          bundle.sportBreakdown.strength.recentMuscleGroups72h.map((mg) => (
+                            <span
+                              key={mg}
+                              className="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]"
+                            >
+                              {mg}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-[var(--muted)]">無紀錄</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           )}

@@ -476,17 +476,37 @@ export class GarminPersonalApiClient {
       ).toLowerCase();
       const mappedType: WorkoutSummary['type'] = typeKey.includes('run')
         ? 'running'
-        : typeKey.includes('cycl') || typeKey.includes('bik')
-          ? 'cycling'
-          : typeKey.includes('swim')
-            ? 'swimming'
-            : typeKey.includes('strength')
-              ? 'strength'
-              : typeKey.includes('walk')
-                ? 'walking'
-                : typeKey.includes('hiit')
-                  ? 'hiit'
-                  : 'other';
+        : typeKey.includes('badminton') ||
+            typeKey.includes('racket') ||
+            typeKey.includes('racquet') ||
+            typeKey.includes('tennis') ||
+            typeKey.includes('squash')
+          ? 'badminton'
+          : typeKey.includes('cycl') || typeKey.includes('bik')
+            ? 'cycling'
+            : typeKey.includes('swim')
+              ? 'swimming'
+              : typeKey.includes('strength') || typeKey.includes('weight')
+                ? 'strength'
+                : typeKey.includes('walk')
+                  ? 'walking'
+                  : typeKey.includes('hiit')
+                    ? 'hiit'
+                    : 'other';
+
+      const durationSec = Number(a.duration ?? 0);
+      const distanceMeters =
+        a.distance !== undefined && Number(a.distance) > 0 ? Math.round(Number(a.distance)) : undefined;
+      const avgPaceSecPerKm =
+        distanceMeters && distanceMeters > 100 && durationSec > 0
+          ? Math.round(durationSec / (distanceMeters / 1000))
+          : undefined;
+      const aerobicTe = asNullableNumber(a.aerobicTrainingEffect) ?? undefined;
+      const anaerobicTe = asNullableNumber(a.anaerobicTrainingEffect) ?? undefined;
+      const totalSets =
+        a.totalSets !== undefined && Number(a.totalSets) > 0 ? Math.round(Number(a.totalSets)) : undefined;
+      const totalReps =
+        a.totalReps !== undefined && Number(a.totalReps) > 0 ? Math.round(Number(a.totalReps)) : undefined;
 
       const w: WorkoutSummary = {
         id: String(a.activityId ?? `${date}-${Math.random().toString(36).slice(2, 7)}`),
@@ -494,11 +514,17 @@ export class GarminPersonalApiClient {
         name: String(a.activityName ?? mappedType),
         type: mappedType,
         isAerobicEndurance: mappedType === 'running' || mappedType === 'cycling' || mappedType === 'swimming',
-        durationMinutes: Math.round(Number(a.duration ?? 0) / 60),
+        durationMinutes: Math.round(durationSec / 60),
+        distanceMeters,
+        avgPaceSecPerKm,
         avgHr: a.averageHR ? Number(a.averageHR) : undefined,
         maxHr: a.maxHR ? Number(a.maxHR) : undefined,
         activeCalories: a.calories ? Number(a.calories) : undefined,
         steps: a.steps ? Number(a.steps) : undefined,
+        aerobicTe,
+        anaerobicTe,
+        totalSets,
+        totalReps,
         hrZoneSeconds:
           a.hrTimeInZone_1 !== undefined
             ? [

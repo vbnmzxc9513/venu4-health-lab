@@ -249,3 +249,270 @@ export function computeAerobicZoneDistribution(
     note,
   };
 }
+
+export interface PendingSrpeWorkout {
+  date: string;
+  activityId: string;
+  type: WorkoutSummary['type'];
+  name: string;
+  durationMinutes: number;
+}
+
+export interface SportBreakdownSummary {
+  windowDays: number;
+  running: {
+    sessions: number;
+    totalDistanceKm: number;
+    totalMinutes: number;
+    avgPaceSecPerKm: number | null;
+    avgHr: number | null;
+    avgAerobicTe: number | null;
+    /** Aerobic Efficiency Factor = speed (m/min) / avgHr; higher indicates better aerobic efficiency */
+    efficiencyFactor: number | null;
+    /** % change from earlier half of window to recent half (>= 4 runs with EF required) */
+    efTrendPct: number | null;
+    srpeTotalAu: number;
+  };
+  badminton: {
+    sessions: number;
+    totalMinutes: number;
+    avgHr: number | null;
+    peakHr: number | null;
+    highIntensityZ45Minutes: number;
+    avgAnaerobicTe: number | null;
+    srpeTotalAu: number;
+  };
+  strength: {
+    sessions: number;
+    totalMinutes: number;
+    weeklySets: number;
+    avgRir: number | null;
+    srpeTotalAu: number;
+    recentMuscleGroups72h: string[];
+  };
+  /** Workouts in the last 3 days missing an Activity-Bound sRPE entry */
+  pendingSrpeWorkouts: PendingSrpeWorkout[];
+  /** Warns when lower-body strength overlaps with running/badminton within 72h */
+  lowerBodyOverlapWarning: string | null;
+}
+
+export function formatPaceMinSec(secPerKm: number | null): string {
+  if (secPerKm === null || !Number.isFinite(secPerKm) || secPerKm <= 0) return '—';
+  const rounded = Math.round(secPerKm);
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')} /km`;
+}
+
+/**
+ * Tri-Sport Specialty Breakdown (Running / Badminton / Strength Training).
+ * Preserves Track A (sRPE-TL) vs Track B (aerobic hrTSS) separation while surfacing
+ * modality-specific physiology: Running EF & pace, Badminton Z4-5 & anaerobic TE,
+ * Strength working sets / RIR / 72h muscle-group overlap, and missing sRPE reminders.
+ */
+export function computeSportBreakdown(
+  records: DailyVaultRecord[],
+  _profile?: PhysiologyProfile,
+  windowDays = 28
+): SportBreakdownSummary {
+  const sorted = [...records].sort((a, b) => a.date.localeCompare(b.date));
+  const slice = sorted.slice(-windowDays);
+  const recent3 = sorted.slice(-3);
+  const weeks = Math.max(1, slice.length / 7);
+
+  // Running accumulators
+  let runSessions = 0;
+  let runDistanceM = 0;
+  let runMinutes = 0;
+  let runDistanceWeightedTimeSec = 0;
+  let runDistanceForPaceM = 0;
+  const runFallbackPaces: number[] = [];
+  const runHrs: number[] = [];
+  const runAerobicTes: number[] = [];
+  const runEfs: number[] = [];
+  let runSrpeAu = 0;
+
+  // Badminton accumulators
+  let badSessions = 0;
+  let badMinutes = 0;
+  const badHrs: number[] = [];
+  let badPeakHr: number | null = null;
+  let badZ45Sec = 0;
+  const badAnaerobicTes: number[] = [];
+  let badSrpeAu = 0;
+
+  // Strength accumulators
+  let strSessions = 0;
+  let strMinutes = 0;
+  let strTotalSets = 0;
+  const strRirs: number[] = [];
+  let strSrpeAu = 0;
+
+  for (const rec of slice) {
+    const ctxByActivity = new Map(rec.workoutContexts.map((c) => [c.activityId, c]));
+    const matchedCtxIds = new Set<string>();
+
+    for (const w of rec.garmin.workouts) {
+      const ctx = ctxByActivity.get(w.id);
+      if (ctx) matchedCtxIds.add(ctx.activityId);
+      const ctxAu = ctx ? ctx.srpe * ctx.durationMinutes : 0;
+
+      if (w.type === 'running') {
+        runSessions += 1;
+        runMinutes += w.durationMinutes;
+        runSrpeAu += ctxAu;
+        if (w.avgHr) runHrs.push(w.avgHr);
+        if (typeof w.aerobicTe === 'number') runAerobicTes.push(w.aerobicTe);
+
+        if (w.distanceMeters && w.distanceMeters > 0) {
+          runDistanceM += w.distanceMeters;
+          if (w.durationMinutes > 0) {
+            runDistanceForPaceM += w.distanceMeters;
+            runDistanceWeightedTimeSec += w.durationMinutes * 60;
+            if (w.avgHr && w.avgHr > 0) {
+              const speedMPerMin = w.distanceMeters / w.durationMinutes;
+              runEfs.push(speedMPerMin / w.avgHr);
+            }
+          }
+        } else if (w.avgPaceSecPerKm && w.avgPaceSecPerKm > 0) {
+          runFallbackPaces.push(w.avgPaceSecPerKm);
+          if (w.avgHr && w.avgHr > 0) {
+            const speedMPerMin = 1000 / (w.avgPaceSecPerKm / 60);
+            runEfs.push(speedMPerMin / w.avgHr);
+          }
+        }
+      } else if (w.type === 'badminton') {
+        badSessions += 1;
+        badMinutes += w.durationMinutes;
+        badSrpeAu += ctxAu;
+        if (w.avgHr) badHrs.push(w.avgHr);
+        const peak = w.maxHr ?? w.avgHr;
+        if (peak && (badPeakHr === null || peak > badPeakHr)) badPeakHr = peak;
+        if (w.hrZoneSeconds) {
+          badZ45Sec += w.hrZoneSeconds[3] + w.hrZoneSeconds[4];
+        }
+        if (typeof w.anaerobicTe === 'number') badAnaerobicTes.push(w.anaerobicTe);
+      } else if (w.type === 'strength') {
+        strSessions += 1;
+        strMinutes += w.durationMinutes;
+        strSrpeAu += ctxAu;
+        if (ctx && typeof ctx.rir === 'number') strRirs.push(ctx.rir);
+        const sets = ctx?.totalSets ?? w.totalSets ?? 0;
+        if (sets > 0) strTotalSets += sets;
+      }
+    }
+
+    // Account for manually logged contexts without a matching watch activity
+    for (const ctx of rec.workoutContexts) {
+      if (matchedCtxIds.has(ctx.activityId)) continue;
+      const ctxAu = ctx.srpe * ctx.durationMinutes;
+      if (ctx.modality === 'racket') {
+        badSessions += 1;
+        badMinutes += ctx.durationMinutes;
+        badSrpeAu += ctxAu;
+      } else if (ctx.modality === 'strength') {
+        strSessions += 1;
+        strMinutes += ctx.durationMinutes;
+        strSrpeAu += ctxAu;
+        if (ctx.totalSets && ctx.totalSets > 0) strTotalSets += ctx.totalSets;
+        if (typeof ctx.rir === 'number') strRirs.push(ctx.rir);
+      }
+    }
+  }
+
+  // Last 72h (3 days): pending sRPE check, recent strength muscle groups & lower-body overlap
+  const pendingSrpeWorkouts: PendingSrpeWorkout[] = [];
+  const muscleGroupSet = new Set<string>();
+  let recentLowerBodyImpactSport: string | null = null;
+
+  for (const rec of recent3) {
+    const ctxIds = new Set(rec.workoutContexts.map((c) => c.activityId));
+    for (const w of rec.garmin.workouts) {
+      if (!ctxIds.has(w.id)) {
+        pendingSrpeWorkouts.push({
+          date: rec.date,
+          activityId: w.id,
+          type: w.type,
+          name: w.name,
+          durationMinutes: w.durationMinutes,
+        });
+      }
+      if (w.type === 'badminton') recentLowerBodyImpactSport = '羽球';
+      else if (w.type === 'running' && !recentLowerBodyImpactSport) recentLowerBodyImpactSport = '跑步';
+    }
+    for (const ctx of rec.workoutContexts) {
+      if (ctx.modality === 'strength' && ctx.muscleGroups) {
+        for (const mg of ctx.muscleGroups) {
+          if (mg.trim()) muscleGroupSet.add(mg.trim());
+        }
+      }
+      if (ctx.modality === 'racket') recentLowerBodyImpactSport = '羽球';
+    }
+  }
+
+  const recentMuscleGroups72h = [...muscleGroupSet];
+  const hasLowerBodyStrength = recentMuscleGroups72h.some((mg) =>
+    /下肢|腿|臀|深蹲|硬舉|legs?|lower/i.test(mg)
+  );
+  const lowerBodyOverlapWarning =
+    hasLowerBodyStrength && recentLowerBodyImpactSport
+      ? `近 72 小時內同時安排「下肢重訓」與「${recentLowerBodyImpactSport}」，股四頭／阿基里斯腱與膝關節離心負荷重疊，建議留意下肢痠痛 (DOMS) 並適度留 2–3 RIR 或調整步伐衝擊。`
+      : null;
+
+  const avgPaceSecPerKm =
+    runDistanceForPaceM > 0
+      ? Math.round(runDistanceWeightedTimeSec / (runDistanceForPaceM / 1000))
+      : runFallbackPaces.length > 0
+        ? Math.round(mean(runFallbackPaces))
+        : null;
+
+  const efficiencyFactor =
+    runEfs.length > 0 ? Math.round(mean(runEfs) * 100) / 100 : null;
+
+  let efTrendPct: number | null = null;
+  if (runEfs.length >= 4) {
+    const mid = Math.floor(runEfs.length / 2);
+    const earlier = mean(runEfs.slice(0, mid));
+    const recent = mean(runEfs.slice(mid));
+    if (earlier > 0) {
+      efTrendPct = Math.round(((recent - earlier) / earlier) * 1000) / 10;
+    }
+  }
+
+  return {
+    windowDays,
+    running: {
+      sessions: runSessions,
+      totalDistanceKm: Math.round((runDistanceM / 1000) * 10) / 10,
+      totalMinutes: Math.round(runMinutes),
+      avgPaceSecPerKm,
+      avgHr: runHrs.length > 0 ? Math.round(mean(runHrs)) : null,
+      avgAerobicTe:
+        runAerobicTes.length > 0 ? Math.round(mean(runAerobicTes) * 10) / 10 : null,
+      efficiencyFactor,
+      efTrendPct,
+      srpeTotalAu: Math.round(runSrpeAu),
+    },
+    badminton: {
+      sessions: badSessions,
+      totalMinutes: Math.round(badMinutes),
+      avgHr: badHrs.length > 0 ? Math.round(mean(badHrs)) : null,
+      peakHr: badPeakHr,
+      highIntensityZ45Minutes: Math.round(badZ45Sec / 60),
+      avgAnaerobicTe:
+        badAnaerobicTes.length > 0 ? Math.round(mean(badAnaerobicTes) * 10) / 10 : null,
+      srpeTotalAu: Math.round(badSrpeAu),
+    },
+    strength: {
+      sessions: strSessions,
+      totalMinutes: Math.round(strMinutes),
+      weeklySets: Math.round((strTotalSets / weeks) * 10) / 10,
+      avgRir: strRirs.length > 0 ? Math.round(mean(strRirs) * 10) / 10 : null,
+      srpeTotalAu: Math.round(strSrpeAu),
+      recentMuscleGroups72h,
+    },
+    pendingSrpeWorkouts,
+    lowerBodyOverlapWarning,
+  };
+}
+
