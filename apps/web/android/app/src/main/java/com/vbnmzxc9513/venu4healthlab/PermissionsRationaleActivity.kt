@@ -21,7 +21,7 @@ class PermissionsRationaleActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "Venu 4 Health Lab — Android Health Connect 隱私權說明"
+            text = "Garmin 狐狸教練 — Android Health Connect 隱私權說明"
             textSize = 20f
             setPadding(0, 0, 0, pad / 2)
         }
@@ -31,7 +31,7 @@ class PermissionsRationaleActivity : AppCompatActivity() {
                 本應用程式僅以「唯讀（Read-Only）」方式向 Android Health Connect 讀取以下你主動授權的個人健康資料：
                 • 體重與體脂（例如藍牙體重計同步紀錄）
                 • 每日步數與第三方運動紀錄
-                • 睡眠、靜息心率、HRV (rMSSD)、血氧與呼吸率（作為 Garmin Venu 4 之多來源互補）
+                • 睡眠、靜息心率、HRV (rMSSD)、血氧與呼吸率（作為 Garmin 手錶之多來源互補）
 
                 資料用途與隱私承諾：
                 1. 所有資料僅傳送至你自己部署與控管的 Cloudflare Worker，並以分月檔案形式備份於你個人的 Google Drive (GarminHealthVault/)。

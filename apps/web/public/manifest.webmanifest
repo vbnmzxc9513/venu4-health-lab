@@ -1,11 +1,11 @@
 {
-  "name": "Venu 4 Health Lab",
-  "short_name": "Venu4 Lab",
-  "description": "Garmin Venu 4 專業運動科學與個人身心健康分析平台",
+  "name": "Garmin 狐狸教練",
+  "short_name": "狐狸教練",
+  "description": "Garmin 手錶與運動科學個人健康教練（支援 Health Connect、Google Drive 與 AI 串接）",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0f172a",
-  "theme_color": "#1d4ed8",
+  "background_color": "#EEF6FF",
+  "theme_color": "#1F4ED4",
   "icons": [
     {
       "src": "/icon-192.png",

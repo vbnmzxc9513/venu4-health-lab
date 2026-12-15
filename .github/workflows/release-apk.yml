@@ -109,12 +109,12 @@ jobs:
           if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
             ./gradlew assembleRelease --no-daemon
             SRC_APK="app/build/outputs/apk/release/app-release.apk"
-            OUT_NAME="venu4-health-lab-${TAG}-release.apk"
+            OUT_NAME="garmin-fox-coach-${TAG}-release.apk"
             BUILD_KIND="Signed Release APK"
           else
             ./gradlew assembleDebug --no-daemon
             SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
-            OUT_NAME="venu4-health-lab-${TAG}-debug.apk"
+            OUT_NAME="garmin-fox-coach-${TAG}-debug.apk"
             BUILD_KIND="Installable Debug APK (configure ANDROID_KEYSTORE_* secrets for production signing)"
           fi
 
@@ -146,7 +146,7 @@ jobs:
 
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
           {
-            echo "## Venu 4 Health Lab ${TAG}"
+            echo "## Garmin 狐狸教練 ${TAG}"
             echo ""
             echo "- **Build Type**: ${BUILD_KIND}"
             echo "- **App ID**: \`com.vbnmzxc9513.venu4healthlab\`"
@@ -154,7 +154,7 @@ jobs:
             echo "- **SHA-256**: \`${SHA_VALUE}\`"
             echo ""
             echo "### 安裝方式"
-            echo "下載下方 \`.apk\` 檔案至 Android 手機直接點選安裝（首次安裝需允許「安裝未知應用程式」）。"
+            echo "下載下方 \`.apk\` 檔案至 Android 手機直接點選安裝（已使用永久簽章金鑰，可直接原地覆蓋更新，無須解除安裝）。"
           } > "${NOTES_FILE}"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -165,7 +165,7 @@ jobs:
               PRERELEASE_FLAG="--prerelease"
             fi
             gh release create "${TAG}" "${APK_PATH}" "${SHA_PATH}" \
-              --title "Venu 4 Health Lab ${TAG}" \
+              --title "Garmin 狐狸教練 ${TAG}" \
               --notes-file "${NOTES_FILE}" \
               --target "${GITHUB_SHA}" \
               ${PRERELEASE_FLAG}

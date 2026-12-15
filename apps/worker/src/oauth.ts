@@ -473,7 +473,7 @@ export async function handleOAuthRequest(
     const pendingId = randomBase64Url(16);
     const pending: PendingAuthRequest = {
       clientId: 'venu4_mobile_app',
-      clientName: 'Venu 4 Coach App',
+      clientName: 'Garmin 狐狸教練 App',
       redirectUri,
       state,
       codeChallenge,
@@ -611,14 +611,14 @@ export async function handleOAuthRequest(
     return html(
       `<!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>授權 Venu 4 Health Lab MCP</title>
+<title>授權 Garmin 狐狸教練 MCP</title>
 <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}
 .card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:24px;max-width:420px;width:100%}
 .meta{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;font-size:12px;color:#cbd5e1;margin:12px 0}
 input,button{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;margin-top:10px;font-size:14px}
 input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#2563eb;color:#fff;border:0;font-weight:600;cursor:pointer}</style></head>
 <body><div class="card">
-<h2>授權 ${escapeHtml(client.clientName)} 存取 Venu 4 Health Lab</h2>
+<h2>授權 ${escapeHtml(client.clientName)} 存取 Garmin 狐狸教練</h2>
 <div class="meta">
   <div><strong>目標回傳網域：</strong>${escapeHtml(redirectHost)}</div>
   <div><strong>要求權限：</strong>${escapeHtml(scope)}</div>
@@ -748,7 +748,7 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
         return html(`<!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="0;url=${escapedUrl}">
-<title>登入成功 — Venu 4 Coach</title>
+<title>登入成功 — Garmin 狐狸教練</title>
 <style>body{font-family:system-ui,sans-serif;background:#eef6ff;color:#1e293b;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}
 .card{background:#fff;border:2.5px solid #0f172a;border-bottom:6px solid #0f172a;border-radius:24px;padding:28px;max-width:380px;width:100%;text-align:center}
 .btn{display:block;width:100%;box-sizing:border-box;padding:14px 16px;border-radius:16px;background:#2563eb;color:#fff;font-weight:800;font-size:15px;text-decoration:none;border:2px solid #0f172a;border-bottom:4px solid #0f172a;margin-top:18px}
@@ -756,8 +756,8 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
 <body><div class="card">
 <div style="font-size:40px">🦊✓</div>
 <h2 style="margin:8px 0 4px">Google 帳號驗證成功！</h2>
-<div class="sub">${escapeHtml(userInfo.email)}<br>正自動跳回 Venu 4 Coach App...</div>
-<a class="btn" href="${escapedUrl}">立即返回 Venu 4 Coach →</a>
+<div class="sub">${escapeHtml(userInfo.email)}<br>正自動跳回 Garmin 狐狸教練 App...</div>
+<a class="btn" href="${escapedUrl}">立即返回 Garmin 狐狸教練 →</a>
 </div></body></html>`);
       }
 
@@ -775,7 +775,7 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
     const redirectHost = redirectParsed.host;
     return html(`<!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>確認授權 — Venu 4 Health Lab</title>
+<title>確認授權 — Garmin 狐狸教練</title>
 <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}
 .card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:24px;max-width:420px;width:100%}
 .meta{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;font-size:12px;color:#cbd5e1;margin:12px 0;line-height:1.6}
@@ -826,7 +826,7 @@ button{width:100%;padding:12px;border-radius:10px;border:0;font-weight:700;curso
     return html(`<!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="0;url=${escapedDest}">
-<title>${heading} — Venu 4 Health Lab</title>
+<title>${heading} — Garmin 狐狸教練</title>
 <style>body{font-family:system-ui,sans-serif;background:#eef6ff;color:#1e293b;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}
 .card{background:#fff;border:2.5px solid #0f172a;border-bottom:6px solid #0f172a;border-radius:24px;padding:28px;max-width:380px;width:100%;text-align:center}
 .btn{display:block;width:100%;box-sizing:border-box;padding:14px 16px;border-radius:16px;background:#2563eb;color:#fff;font-weight:800;font-size:15px;text-decoration:none;border:2px solid #0f172a;border-bottom:4px solid #0f172a;margin-top:18px}

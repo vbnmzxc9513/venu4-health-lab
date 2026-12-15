@@ -901,7 +901,7 @@ export function SettingsDrawer(props: Props) {
                     const url = URL.createObjectURL(blob);
                     const a = document.createElement('a');
                     a.href = url;
-                    a.download = `venu4-backup-${latestDate}.json`;
+                    a.download = `garmin-fox-coach-backup-${latestDate}.json`;
                     a.click();
                     URL.revokeObjectURL(url);
                     setBackupMsg('已下載 JSON 備份檔 ✓');

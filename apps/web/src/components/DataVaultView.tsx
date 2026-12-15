@@ -755,7 +755,7 @@ export function DataVaultView({ bundle, onOpenSettings }: Props) {
         </div>
         {(g.weightKg === null || g.weightKg === undefined || g.spo2NightAvg === null) && (
           <p className="text-[11px] font-bold text-[var(--muted)] leading-relaxed">
-            💡 提示：體重可從右上角 ⚙️ 連結 Android Health Connect 同步藍牙體重計；血氧與皮膚溫度需於 Venu 4 手錶睡眠感測設定開啟。
+            💡 提示：體重可從右上角 ⚙️ 連結 Android Health Connect 同步藍牙體重計；血氧與皮膚溫度需於 Garmin 手錶睡眠感測設定開啟。
           </p>
         )}
       </section>

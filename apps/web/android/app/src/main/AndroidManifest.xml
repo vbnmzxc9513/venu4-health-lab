@@ -38,7 +38,7 @@
         <!-- Required by Android Health Connect (Android <= 13) -->
         <activity
             android:name=".PermissionsRationaleActivity"
-            android:label="Venu 4 Health Lab 隱私權說明"
+            android:label="Garmin 狐狸教練 隱私權說明"
             android:exported="true">
             <intent-filter>
                 <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />

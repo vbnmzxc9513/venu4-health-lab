@@ -31,7 +31,7 @@ import { AnalyticsView, type AnalyticsSubView } from './components/AnalyticsView
 import { ConflictModal } from './components/ConflictModal';
 import { DailyQuestSheet } from './components/DailyQuestSheet';
 import { DataVaultView } from './components/DataVaultView';
-import { FOX_AVATAR_SRC, FoxMascot } from './components/FoxMascot';
+import { FoxMascot } from './components/FoxMascot';
 import { SettingsDrawer, type SettingsTabId } from './components/SettingsDrawer';
 import { SportsView } from './components/SportsView';
 import {
@@ -812,14 +812,14 @@ export default function App() {
         <header className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <img
-              src={FOX_AVATAR_SRC}
-              alt="Venu 4 Fox"
-              className="w-10 h-10 rounded-2xl bg-[var(--card)] border-2 border-[var(--ink)] p-0.5 object-contain shrink-0"
+              src="/icon-192.png"
+              alt="Garmin 狐狸教練"
+              className="w-10 h-10 rounded-2xl border-2 border-[var(--ink)] object-cover shrink-0 shadow-[0_2px_0_var(--ink)]"
             />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <h1 className="text-base sm:text-lg font-black tracking-tight truncate">
-                  Venu 4 Coach
+                  Garmin 狐狸教練
                 </h1>
                 <button
                   type="button"
