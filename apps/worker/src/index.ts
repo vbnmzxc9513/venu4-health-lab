@@ -190,15 +190,25 @@ export default {
       }
 
       if (path === '/api/health') {
+        const hasKvDriveRefresh = Boolean(
+          await kv.getJson<{ token?: string }>('google:drive_refresh_token')
+        );
+        const driveConfigured = Boolean(
+          env.GOOGLE_CLIENT_ID &&
+            env.GOOGLE_CLIENT_SECRET &&
+            (env.GOOGLE_REFRESH_TOKEN || hasKvDriveRefresh)
+        );
+        const googleLoginConfigured = Boolean(
+          env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.ALLOWED_USER_EMAIL
+        );
         return jsonResponse(
           {
             ok: true,
             service: 'venu4-health-lab-worker',
-            version: '0.9.0',
+            version: '0.10.0',
             garminConfigured: Boolean(env.GARMIN_PERSONAL_API_KEY),
-            driveConfigured: Boolean(
-              env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.GOOGLE_REFRESH_TOKEN
-            ),
+            driveConfigured,
+            googleLoginConfigured,
             kvConfigured: kv.isPersistent,
             coordinatorBound: Boolean(env.VAULT_COORDINATOR),
             oauthEnabled: Boolean(env.GOOGLE_CLIENT_ID || env.API_ACCESS_TOKEN),
@@ -227,7 +237,7 @@ export default {
           return jsonResponse(
             {
               name: 'venu4-health-lab-mcp',
-              version: '0.9.0',
+              version: '0.10.0',
               transport: 'streamable-http',
               status: 'ready',
               authenticatedAs: authCheck.subject,

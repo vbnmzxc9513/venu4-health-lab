@@ -21,6 +21,7 @@ import {
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 const DRIVE_TOKEN_KV_KEY = 'google:drive_access_token';
+export const DRIVE_REFRESH_TOKEN_KV_KEY = 'google:drive_refresh_token';
 
 interface DriveFileEntry {
   id: string;
@@ -64,6 +65,21 @@ export class GoogleDriveSyncClient {
     );
   }
 
+  async resolveRefreshToken(): Promise<string | null> {
+    if (this.env.GOOGLE_REFRESH_TOKEN) return this.env.GOOGLE_REFRESH_TOKEN;
+    if (this.kv) {
+      const stored = await this.kv.getJson<{ token?: string }>(DRIVE_REFRESH_TOKEN_KV_KEY);
+      if (stored?.token) return stored.token;
+    }
+    return null;
+  }
+
+  async isConfiguredAsync(): Promise<boolean> {
+    if (!this.env.GOOGLE_CLIENT_ID || !this.env.GOOGLE_CLIENT_SECRET) return false;
+    const rt = await this.resolveRefreshToken();
+    return Boolean(rt);
+  }
+
   private async getDriveAccessToken(forceRefresh = false): Promise<string> {
     const now = Date.now();
     if (!forceRefresh && this.cachedAccessToken && now < this.cachedAccessToken.expiresAt - 60_000) {
@@ -78,13 +94,18 @@ export class GoogleDriveSyncClient {
       }
     }
 
+    const refreshToken = await this.resolveRefreshToken();
+    if (!refreshToken) {
+      throw new DriveApiError('oauth_token_refresh', 401, 'Missing Google Drive refresh token');
+    }
+
     const res = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         client_id: this.env.GOOGLE_CLIENT_ID!,
         client_secret: this.env.GOOGLE_CLIENT_SECRET!,
-        refresh_token: this.env.GOOGLE_REFRESH_TOKEN!,
+        refresh_token: refreshToken,
         grant_type: 'refresh_token',
       }),
     });
@@ -361,7 +382,7 @@ export class GoogleDriveSyncClient {
    * Pushes only the dirty partitions + LLM exports to Google Drive, verifying res.ok on every call.
    */
   async pushPartitionedDelta(state: VaultState, dirty: DirtySyncScope): Promise<void> {
-    if (!this.isConfigured()) return;
+    if (!(await this.isConfiguredAsync())) return;
 
     const rootName = this.env.DRIVE_ROOT_FOLDER_NAME || 'GarminHealthVault';
     const rootId = await this.ensureFolder(rootName);

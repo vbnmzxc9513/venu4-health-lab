@@ -269,4 +269,108 @@ describe('Route B: OAuth 2.0 DCR + PKCE S256, Garmin Upgrades, Drive Archives & 
     expect(md).toContain('## 逐日紀錄明細');
     expect(md).toContain(bundle.records[bundle.records.length - 1]!.date);
   });
+
+  it('v0.10.0: completes 1-tap App Google Sign-In (PKCE S256 -> venu4coach://auth) and auto-enables Drive backup in KV', async () => {
+    const origin = 'https://venu4-health.example.workers.dev';
+    const env = {
+      GOOGLE_CLIENT_ID: 'test-client-id.apps.googleusercontent.com',
+      GOOGLE_CLIENT_SECRET: 'test-client-secret',
+      ALLOWED_USER_EMAIL: 'owner@example.com',
+      API_ACCESS_TOKEN: 'owner-static-secret',
+    };
+
+    const verifier = 'app-pkce-verifier-9876543210-abcdef';
+    const challenge = await sha256Base64Url(verifier);
+
+    // 1. Disallowed return URL is rejected
+    const badStart = await worker.fetch(
+      new Request(
+        `${origin}/auth/google/start?redirect_uri=${encodeURIComponent('https://evil.example/steal')}&code_challenge=${challenge}&code_challenge_method=S256&state=s0`
+      ),
+      env
+    );
+    expect(badStart.status).toBe(400);
+
+    // 2. Valid native Android deep-link start redirects to Google OAuth with drive.file offline scope
+    const startRes = await worker.fetch(
+      new Request(
+        `${origin}/auth/google/start?redirect_uri=${encodeURIComponent('venu4coach://auth')}&code_challenge=${challenge}&code_challenge_method=S256&state=state_app_1`
+      ),
+      env
+    );
+    expect(startRes.status).toBe(302);
+    const googleUrl = new URL(startRes.headers.get('Location')!);
+    expect(googleUrl.origin).toBe('https://accounts.google.com');
+    expect(googleUrl.searchParams.get('redirect_uri')).toBe(`${origin}/oauth/google-callback`);
+    expect(googleUrl.searchParams.get('scope')).toContain('drive.file');
+    expect(googleUrl.searchParams.get('access_type')).toBe('offline');
+    const pendingState = googleUrl.searchParams.get('state')!;
+    expect(pendingState).toBeTruthy();
+
+    // 3. Google callback exchanges code, verifies owner email, saves Drive refresh_token in KV, and returns venu4coach://auth HTML
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('oauth2.googleapis.com/token')) {
+        return new Response(
+          JSON.stringify({ access_token: 'g_acc_123', refresh_token: 'g_drive_refresh_xyz' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.includes('googleapis.com/oauth2/v3/userinfo')) {
+        return new Response(
+          JSON.stringify({ email: 'owner@example.com', email_verified: true }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const cbRes = await worker.fetch(
+      new Request(`${origin}/oauth/google-callback?code=google_code_abc&state=${pendingState}`),
+      env
+    );
+    expect(cbRes.status).toBe(200);
+    const htmlBody = await cbRes.text();
+    const match = htmlBody.match(/venu4coach:\/\/auth\?[^"&]+(?:&amp;[^"&]+)*/);
+    expect(match).not.toBeNull();
+    const callbackUrl = new URL(match![0].replace(/&amp;/g, '&'));
+    expect(callbackUrl.searchParams.get('state')).toBe('state_app_1');
+    expect(callbackUrl.searchParams.get('drive_linked')).toBe('1');
+    const appCode = callbackUrl.searchParams.get('code')!;
+    expect(appCode).toBeTruthy();
+
+    // 4. App exchanges PKCE code for rotating Bearer + Refresh tokens
+    const tokRes = await worker.fetch(
+      new Request(`${origin}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'authorization_code',
+          client_id: 'venu4_mobile_app',
+          redirect_uri: 'venu4coach://auth',
+          code: appCode,
+          code_verifier: verifier,
+        }),
+      }),
+      env
+    );
+    expect(tokRes.status).toBe(200);
+    const tokJson = (await tokRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      user_email: string;
+    };
+    expect(tokJson.access_token).toMatch(/^v4mcp_/);
+    expect(tokJson.refresh_token).toMatch(/^v4ref_/);
+    expect(tokJson.user_email).toBe('owner@example.com');
+
+    // 5. Health endpoint automatically reports driveConfigured: true from KV without GOOGLE_REFRESH_TOKEN env
+    const healthRes = await worker.fetch(new Request(`${origin}/api/health`), env);
+    const healthJson = (await healthRes.json()) as {
+      driveConfigured: boolean;
+      googleLoginConfigured: boolean;
+    };
+    expect(healthJson.googleLoginConfigured).toBe(true);
+    expect(healthJson.driveConfigured).toBe(true);
+  });
 });

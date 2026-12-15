@@ -1,5 +1,7 @@
 package com.vbnmzxc9513.venu4healthlab;
 
+import android.content.Intent;
+import android.net.Uri;
 import android.os.Bundle;
 import androidx.activity.result.ActivityResultLauncher;
 import com.getcapacitor.BridgeActivity;
@@ -12,6 +14,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(HealthConnectPlugin.class);
+        registerPlugin(AuthBridgePlugin.class);
         super.onCreate(savedInstanceState);
 
         healthPermissionLauncher = registerForActivityResult(
@@ -25,6 +28,28 @@ public class MainActivity extends BridgeActivity {
                 }
             }
         );
+
+        dispatchAuthIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        dispatchAuthIntent(intent);
+    }
+
+    private void dispatchAuthIntent(Intent intent) {
+        if (intent == null) return;
+        Uri data = intent.getData();
+        if (data != null && "venu4coach".equalsIgnoreCase(data.getScheme())) {
+            if (getBridge() != null) {
+                PluginHandle handle = getBridge().getPlugin("AuthBridge");
+                if (handle != null && handle.getInstance() instanceof AuthBridgePlugin) {
+                    ((AuthBridgePlugin) handle.getInstance()).handleIncomingAuthUrl(data.toString());
+                }
+            }
+        }
     }
 
     public void launchHealthConnectPermissions(Set<String> permissions) {

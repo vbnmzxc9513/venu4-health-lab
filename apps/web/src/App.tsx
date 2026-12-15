@@ -33,6 +33,11 @@ import { DailyQuestSheet } from './components/DailyQuestSheet';
 import { FOX_AVATAR_SRC, FoxMascot } from './components/FoxMascot';
 import { SettingsDrawer, type SettingsTabId } from './components/SettingsDrawer';
 import { SportsView } from './components/SportsView';
+import {
+  registerGoogleAuthCallbackListener,
+  resolveGoogleAuthBaseUrl,
+  startGoogleSignIn,
+} from './native/googleAuth';
 import { isAndroidNativeRuntime, syncFromNativeHealthConnect } from './native/healthConnect';
 
 type TabId = 'today' | 'sports' | 'trends' | 'agent';
@@ -218,9 +223,34 @@ export default function App() {
     }
   };
 
+  const handleOneTapGoogleSignIn = async () => {
+    setApiError(null);
+    try {
+      await startGoogleSignIn();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : '無法開啟 Google 登入');
+    }
+  };
+
   useEffect(() => {
     loadInitial();
+    const cleanup = registerGoogleAuthCallbackListener((res) => {
+      if (res.error) {
+        setApiError(res.error);
+        return;
+      }
+      setQuickStartOpen(false);
+      setSettingsOpen(false);
+      setLoadError(null);
+      setSyncNotice(
+        `已登入 ${res.email ?? 'Google 帳號'}${res.driveLinked ? ' · Google Drive 自動備份已開啟 ✓' : ' ✓'}`
+      );
+      void loadInitial();
+    });
+    return cleanup;
   }, []);
+
+  const hasCloudBaseUrl = Boolean(resolveGoogleAuthBaseUrl());
 
   if (!bundle && loadError) {
     return (
@@ -232,7 +262,16 @@ export default function App() {
           <h1 className="text-lg font-black text-[var(--error)]">連不上你的健康伺服器</h1>
           <p className="text-xs font-bold text-[var(--muted)]">{loadError}</p>
           <div className="flex flex-col gap-2.5 pt-1">
-            <button type="button" onClick={loadInitial} className="btn-3d btn-3d-primary py-3 text-sm">
+            {hasCloudBaseUrl && (
+              <button
+                type="button"
+                onClick={handleOneTapGoogleSignIn}
+                className="btn-3d btn-3d-primary py-3 text-sm"
+              >
+                🔵 使用 Google 帳號重新登入
+              </button>
+            )}
+            <button type="button" onClick={loadInitial} className="btn-3d btn-3d-soft py-3 text-sm">
               重新連線
             </button>
             <button
@@ -1370,6 +1409,22 @@ export default function App() {
             </div>
 
             <div className="space-y-2.5">
+              {hasCloudBaseUrl && (
+                <button
+                  type="button"
+                  onClick={handleOneTapGoogleSignIn}
+                  className="btn-3d btn-3d-primary w-full py-3.5 px-4 text-left justify-between"
+                >
+                  <div>
+                    <div className="text-sm font-black">🔵 使用 Google 帳號一鍵登入</div>
+                    <div className="text-[11px] font-bold opacity-90">
+                      免貼網址與 Token · 自動連上 Garmin ＋ Google Drive 備份
+                    </div>
+                  </div>
+                  <span className="text-base">→</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={async () => {
@@ -1409,12 +1464,12 @@ export default function App() {
                   setSettingsTab('connect');
                   setSettingsOpen(true);
                 }}
-                className="btn-3d btn-3d-primary w-full py-3.5 px-4 text-left justify-between"
+                className="btn-3d btn-3d-soft w-full py-3 px-4 text-left justify-between"
               >
                 <div>
-                  <div className="text-sm font-black">☁️ 連接雲端伺服器</div>
-                  <div className="text-[11px] font-bold opacity-90">
-                    串接 Cloudflare Worker、Garmin 與 Google Drive
+                  <div className="text-sm font-black">☁️ 進階雲端連線設定</div>
+                  <div className="text-[11px] font-bold opacity-80">
+                    自訂 Cloudflare Worker 網址或貼上 Token
                   </div>
                 </div>
                 <span className="text-base">→</span>

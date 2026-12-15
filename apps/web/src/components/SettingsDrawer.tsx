@@ -7,12 +7,14 @@ import {
   type PhysiologyProfile,
 } from '@venu4/shared';
 import {
+  clearServerConfig,
   enterDemoMode,
   enterLocalDeviceMode,
   exportLocalVaultJson,
   fetchIssuedOAuthTokens,
   flushDriveSyncQueue,
   getAppDataMode,
+  getDefaultCloudBaseUrl,
   getServerConfig,
   importLocalVaultJson,
   ingestHealthConnectRecords,
@@ -26,6 +28,7 @@ import {
   type IssuedOAuthTokenSummary,
   type ServerHealthStatus,
 } from '../api';
+import { startGoogleSignIn } from '../native/googleAuth';
 import {
   checkNativeHealthConnectAvailability,
   openNativeHealthConnectSettings,
@@ -84,8 +87,11 @@ export function SettingsDrawer(props: Props) {
 
   // Server & Cloud Sync
   const initCfg = getServerConfig();
-  const [serverUrl, setServerUrl] = useState(initCfg.baseUrl);
+  const [serverUrl, setServerUrl] = useState(initCfg.baseUrl || getDefaultCloudBaseUrl());
   const [serverToken, setServerToken] = useState(initCfg.accessToken);
+  const [signedInEmail, setSignedInEmail] = useState(initCfg.userEmail ?? '');
+  const [manualTokenOpen, setManualTokenOpen] = useState(!getDefaultCloudBaseUrl() && !initCfg.userEmail);
+  const [googleBusy, setGoogleBusy] = useState(false);
   const [connStatus, setConnStatus] = useState<ServerHealthStatus | null>(null);
   const [testingConn, setTestingConn] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -145,8 +151,9 @@ export function SettingsDrawer(props: Props) {
     if (open) {
       setTab(initialTab);
       const cfg = getServerConfig();
-      setServerUrl(cfg.baseUrl);
+      setServerUrl(cfg.baseUrl || getDefaultCloudBaseUrl());
       setServerToken(cfg.accessToken);
+      setSignedInEmail(cfg.userEmail ?? '');
       checkNativeHealthConnectAvailability().then(setHcInfo);
     }
   }, [open, initialTab]);
@@ -413,21 +420,104 @@ export function SettingsDrawer(props: Props) {
 
             {/* Cloud Worker + Garmin + Google Drive Card */}
             <div className="cartoon-card p-4 space-y-3">
-              <h3 className="text-sm font-black">☁️ 雲端伺服器（選配 · Garmin + Drive）</h3>
-              <input
-                type="url"
-                placeholder="Cloudflare Worker 網址（https://...workers.dev）"
-                value={serverUrl}
-                onChange={(e) => setServerUrl(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg)] border-2 border-[var(--border)] font-mono font-bold"
-              />
-              <input
-                type="password"
-                placeholder="API Access Token（存取密碼）"
-                value={serverToken}
-                onChange={(e) => setServerToken(e.target.value)}
-                className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg)] border-2 border-[var(--border)] font-mono font-bold"
-              />
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-black">☁️ Google 帳號與雲端同步</h3>
+                {bundle.storageMode === 'google_drive_do' && (
+                  <span className="px-2 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success-lip)] text-[10px] font-black">
+                    Drive 備份中 ✓
+                  </span>
+                )}
+              </div>
+
+              {signedInEmail ? (
+                <div className="p-3 rounded-2xl bg-[var(--success-soft)] border-2 border-[var(--success)] flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-black text-[var(--success-lip)]">
+                      ✓ 已綁定 Google 帳號
+                    </div>
+                    <div className="font-extrabold text-[var(--fg)] truncate">{signedInEmail}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearServerConfig();
+                      setSignedInEmail('');
+                      setServerToken('');
+                      setConnStatus(null);
+                      onServerReconnected();
+                    }}
+                    className="btn-3d btn-3d-ghost px-3 py-1.5 text-xs shrink-0"
+                  >
+                    登出
+                  </button>
+                </div>
+              ) : (
+                <p className="text-[11px] font-bold text-[var(--muted)]">
+                  點下方一鍵登入你的 Google 帳號，自動連上 Garmin 手錶伺服器並開通 Google Drive 每日備份，換手機免貼網址與 Token！
+                </p>
+              )}
+
+              <button
+                type="button"
+                disabled={googleBusy}
+                onClick={async () => {
+                  setGoogleBusy(true);
+                  setConnStatus(null);
+                  try {
+                    await startGoogleSignIn(serverUrl);
+                  } catch (err) {
+                    setConnStatus({
+                      ok: false,
+                      error: err instanceof Error ? err.message : '無法啟動 Google 登入',
+                    });
+                  } finally {
+                    setGoogleBusy(false);
+                  }
+                }}
+                className="btn-3d btn-3d-primary w-full py-3 text-sm"
+              >
+                {googleBusy
+                  ? '正在開啟 Google 登入...'
+                  : signedInEmail
+                    ? '🔄 重新授權 Google 帳號（同步 Drive 權限）'
+                    : '🔵 使用 Google 帳號一鍵登入'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setManualTokenOpen((v) => !v)}
+                className="w-full pt-2 border-t-2 border-[var(--bg)] flex items-center justify-between font-extrabold text-[var(--muted)] cursor-pointer"
+              >
+                <span>手動輸入伺服器網址 / Token</span>
+                <span>{manualTokenOpen ? '收折 ▲' : '展開 ▾'}</span>
+              </button>
+
+              {manualTokenOpen && (
+                <div className="space-y-2.5">
+                  <input
+                    type="url"
+                    placeholder="Cloudflare Worker 網址（https://...workers.dev）"
+                    value={serverUrl}
+                    onChange={(e) => setServerUrl(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg)] border-2 border-[var(--border)] font-mono font-bold"
+                  />
+                  <input
+                    type="password"
+                    placeholder="API Access Token（存取密碼）"
+                    value={serverToken}
+                    onChange={(e) => setServerToken(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg)] border-2 border-[var(--border)] font-mono font-bold"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingConn}
+                    onClick={handleConnectCloud}
+                    className="btn-3d btn-3d-soft w-full py-2.5 text-xs"
+                  >
+                    {testingConn ? '測試連線中...' : '測試並以 Token 連線'}
+                  </button>
+                </div>
+              )}
 
               {connStatus && (
                 <div
@@ -442,15 +532,6 @@ export function SettingsDrawer(props: Props) {
                     : `✕ ${connStatus.error}`}
                 </div>
               )}
-
-              <button
-                type="button"
-                disabled={testingConn}
-                onClick={handleConnectCloud}
-                className="btn-3d btn-3d-primary w-full py-2.5 text-sm"
-              >
-                {testingConn ? '測試連線中...' : '測試並連線雲端'}
-              </button>
 
               {/* Collapsible Advanced Garmin / Drive Tools */}
               <button

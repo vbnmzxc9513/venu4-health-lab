@@ -59,7 +59,7 @@ export class DirectDriveVaultRepository implements VaultRepository {
     if (this.hydrated && this.cachedState) {
       return this.cachedState;
     }
-    if (!this.drive.isConfigured()) {
+    if (!(await this.drive.isConfiguredAsync())) {
       this.cachedState = createEmptyVaultState('memory_local');
       this.hydrated = true;
       return this.cachedState;
@@ -76,7 +76,7 @@ export class DirectDriveVaultRepository implements VaultRepository {
       throw new VaultUnavailableError('尚未完成 Google Drive 安全載入，已拒絕寫入以防覆蓋真實資料');
     }
     this.cachedState = state;
-    if (!this.drive.isConfigured()) return;
+    if (!(await this.drive.isConfiguredAsync())) return;
 
     await this.drive.pushPartitionedDelta(state, dirty);
     state.syncStatus.lastDriveSyncAt = new Date().toISOString();

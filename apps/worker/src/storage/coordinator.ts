@@ -181,12 +181,15 @@ class SqliteCoordinatorRepository implements VaultRepository {
   }
 
   async load(): Promise<VaultState> {
+    const driveReady = await this.drive.isConfiguredAsync();
     if (this.hydrated || this.getMetaRow('hydrated') === '1') {
       this.hydrated = true;
-      return this.readStateFromSqlite();
+      const state = this.readStateFromSqlite();
+      if (driveReady) state.storageMode = 'google_drive_do';
+      return state;
     }
 
-    if (!this.drive.isConfigured()) {
+    if (!driveReady) {
       const empty = createEmptyVaultState('memory_local');
       this.seedFullStateIntoSqlite(empty);
       this.hydrated = true;
@@ -208,11 +211,12 @@ class SqliteCoordinatorRepository implements VaultRepository {
     // 1. Commit durably to single-writer SQLite first
     this.writeStateToSqlite(state, dirty);
 
-    if (!this.drive.isConfigured()) return;
+    if (!(await this.drive.isConfiguredAsync())) return;
 
     // 2. Push dirty partitions to Google Drive; if Drive transiently fails, queue & schedule alarm retry
     try {
       await this.drive.pushPartitionedDelta(state, dirty);
+      state.storageMode = 'google_drive_do';
       state.syncStatus.lastDriveSyncAt = new Date().toISOString();
       state.syncStatus.lastDriveError = undefined;
       state.syncStatus.pendingDriveSyncCount = 0;
@@ -239,13 +243,39 @@ class SqliteCoordinatorRepository implements VaultRepository {
   }
 
   async flushPendingDriveQueue(): Promise<{ flushed: number; remaining: number; error?: string }> {
-    if (!this.drive.isConfigured()) return { flushed: 0, remaining: 0 };
+    if (!(await this.drive.isConfiguredAsync())) return { flushed: 0, remaining: 0 };
     const rows = [
       ...this.ctx.storage.sql.exec<{ key: string; payload_json: string; attempts: number }>(
         'SELECT key, payload_json, attempts FROM drive_sync_queue ORDER BY updated_at ASC'
       ),
     ];
-    if (rows.length === 0) return { flushed: 0, remaining: 0 };
+    const state = this.readStateFromSqlite();
+    if (rows.length === 0) {
+      // First-time Drive link backup: if SQLite already has records that have never synced to Drive, push all months now
+      if (!state.syncStatus.lastDriveSyncAt && state.records.length > 0) {
+        const allMonths = [...new Set(state.records.map((r) => r.date.slice(0, 7)))];
+        try {
+          await this.drive.pushPartitionedDelta(state, {
+            meta: true,
+            months: allMonths,
+            auditMonths: allMonths,
+            llmExports: true,
+          });
+          state.storageMode = 'google_drive_do';
+          state.syncStatus.lastDriveSyncAt = new Date().toISOString();
+          state.syncStatus.lastDriveError = undefined;
+          state.syncStatus.pendingDriveSyncCount = 0;
+          this.writeStateToSqlite(state, { meta: true });
+          return { flushed: allMonths.length, remaining: 0 };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          state.syncStatus.lastDriveError = msg;
+          this.writeStateToSqlite(state, { meta: true });
+          return { flushed: 0, remaining: 1, error: msg };
+        }
+      }
+      return { flushed: 0, remaining: 0 };
+    }
 
     // Merge all queued DirtySyncScopes into one idempotent Drive push
     const merged: DirtySyncScope = {
@@ -261,8 +291,6 @@ class SqliteCoordinatorRepository implements VaultRepository {
       if (scope.months) merged.months!.push(...scope.months);
       if (scope.auditMonths) merged.auditMonths!.push(...scope.auditMonths);
     }
-
-    const state = this.readStateFromSqlite();
     try {
       await this.drive.pushPartitionedDelta(state, merged);
       this.ctx.storage.sql.exec('DELETE FROM drive_sync_queue');

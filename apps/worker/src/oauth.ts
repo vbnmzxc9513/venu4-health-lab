@@ -1,6 +1,7 @@
 import type { AgentSource } from '@venu4/shared';
 import type { WorkerEnv } from './env.js';
 import type { VaultKvStore } from './kv.js';
+import { DRIVE_REFRESH_TOKEN_KV_KEY } from './storage/driveSync.js';
 
 interface RegisteredClient {
   clientId: string;
@@ -17,6 +18,7 @@ interface PendingAuthRequest {
   codeChallenge: string;
   codeChallengeMethod: 'S256';
   scope: string;
+  isAppLogin?: boolean;
 }
 
 interface PendingConsentRecord extends PendingAuthRequest {
@@ -140,6 +142,37 @@ export function isAllowedRedirectUri(uri: string, env: WorkerEnv): boolean {
     .filter(Boolean);
   const allowed = [...DEFAULT_ALLOWED_REDIRECT_HOSTS, ...extraHosts];
   return allowed.some((h) => host === h || host.endsWith(`.${h}`));
+}
+
+export function isAllowedAppReturnUri(uri: string, env: WorkerEnv): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(uri);
+  } catch {
+    return false;
+  }
+  // Native Android APK custom scheme callback
+  if (parsed.protocol === 'venu4coach:' && parsed.hostname.toLowerCase() === 'auth') {
+    return true;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1') {
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (env.CORS_ORIGIN && env.CORS_ORIGIN !== '*') {
+    try {
+      if (new URL(env.CORS_ORIGIN).hostname.toLowerCase() === host) return true;
+    } catch {
+      // ignore invalid CORS_ORIGIN
+    }
+  }
+  const extraHosts = (env.OAUTH_ALLOWED_REDIRECT_HOSTS ?? '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const trustedWeb = ['pages.dev', 'workers.dev', 'github.io', ...extraHosts];
+  return trustedWeb.some((h) => host === h || host.endsWith(`.${h}`));
 }
 
 function json(
@@ -374,6 +407,7 @@ export async function handleOAuthRequest(
 
   // Guard all stateful OAuth endpoints in production when VAULT_KV is unbound
   const statefulOAuthPaths = [
+    '/auth/google/start',
     '/oauth/register',
     '/oauth/authorize',
     '/oauth/approve',
@@ -391,6 +425,65 @@ export async function handleOAuthRequest(
       env,
       503
     );
+  }
+
+  // 2b. First-Party App 1-Tap Google Sign-In (PKCE S256 + Automatic Google Drive backup activation)
+  if (request.method === 'GET' && path === '/auth/google/start') {
+    if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.ALLOWED_USER_EMAIL) {
+      return html(
+        '<h3>尚未設定 Google OAuth 憑證（GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / ALLOWED_USER_EMAIL）</h3>',
+        503
+      );
+    }
+    const redirectUri = url.searchParams.get('redirect_uri') ?? '';
+    const state = url.searchParams.get('state') ?? '';
+    const codeChallenge = url.searchParams.get('code_challenge') ?? '';
+    const codeChallengeMethod = (url.searchParams.get('code_challenge_method') ?? 'S256') as 'S256';
+
+    if (!redirectUri || !codeChallenge || codeChallengeMethod !== 'S256') {
+      return json(
+        {
+          error: 'invalid_request',
+          error_description: 'redirect_uri and PKCE S256 code_challenge are required',
+        },
+        env,
+        400
+      );
+    }
+    if (!isAllowedAppReturnUri(redirectUri, env)) {
+      return json(
+        { error: 'invalid_redirect_uri', error_description: 'Disallowed app return redirect_uri' },
+        env,
+        400
+      );
+    }
+
+    const pendingId = randomBase64Url(16);
+    const pending: PendingAuthRequest = {
+      clientId: 'venu4_mobile_app',
+      clientName: 'Venu 4 Coach App',
+      redirectUri,
+      state,
+      codeChallenge,
+      codeChallengeMethod: 'S256',
+      scope: 'health:read health:write',
+      isAppLogin: true,
+    };
+    await kv.putJson(`oauth:pending:${pendingId}`, pending, 600);
+
+    const googleAuth = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    googleAuth.searchParams.set('client_id', env.GOOGLE_CLIENT_ID);
+    googleAuth.searchParams.set('redirect_uri', `${origin}/oauth/google-callback`);
+    googleAuth.searchParams.set('response_type', 'code');
+    googleAuth.searchParams.set(
+      'scope',
+      'openid email https://www.googleapis.com/auth/drive.file'
+    );
+    googleAuth.searchParams.set('access_type', 'offline');
+    googleAuth.searchParams.set('include_granted_scopes', 'true');
+    googleAuth.searchParams.set('prompt', 'consent select_account');
+    googleAuth.searchParams.set('state', pendingId);
+    return Response.redirect(googleAuth.toString(), 302);
   }
 
   // 3. RFC 7591 Dynamic Client Registration (with strict redirect host allowlist)
@@ -576,7 +669,7 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
       }),
     });
     if (!tokenRes.ok) return html('<h3>無法向 Google 驗證登入狀態</h3>', 401);
-    const tokJson = (await tokenRes.json()) as { access_token?: string };
+    const tokJson = (await tokenRes.json()) as { access_token?: string; refresh_token?: string };
 
     const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { Authorization: `Bearer ${tokJson.access_token}` },
@@ -589,6 +682,51 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
       userInfo.email.toLowerCase() !== (env.ALLOWED_USER_EMAIL ?? '').toLowerCase()
     ) {
       return html('<h3>拒絕存取：此帳號不在單人白名單（ALLOWED_USER_EMAIL）內</h3>', 403);
+    }
+
+    // Automatically activate Google Drive backup whenever Google grants a refresh_token
+    if (tokJson.refresh_token) {
+      await kv.putJson(
+        DRIVE_REFRESH_TOKEN_KV_KEY,
+        { token: tokJson.refresh_token, updatedAt: new Date().toISOString() },
+        365 * 24 * 3600
+      );
+    }
+
+    // First-party App 1-tap Google Sign-In -> issue single-use PKCE auth code and return directly to App
+    if (pending.isAppLogin) {
+      const code = randomBase64Url(24);
+      const codeRecord: AuthCodeRecord = {
+        ...pending,
+        email: userInfo.email,
+      };
+      await kv.putJson(`oauth:code:${code}`, codeRecord, 180);
+
+      const dest = new URL(pending.redirectUri);
+      dest.searchParams.set('code', code);
+      if (pending.state) dest.searchParams.set('state', pending.state);
+      dest.searchParams.set('drive_linked', tokJson.refresh_token || env.GOOGLE_REFRESH_TOKEN ? '1' : '0');
+      const destStr = dest.toString();
+
+      if (dest.protocol === 'venu4coach:') {
+        const escapedUrl = escapeHtml(destStr);
+        return html(`<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="0;url=${escapedUrl}">
+<title>登入成功 — Venu 4 Coach</title>
+<style>body{font-family:system-ui,sans-serif;background:#eef6ff;color:#1e293b;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}
+.card{background:#fff;border:2.5px solid #0f172a;border-bottom:6px solid #0f172a;border-radius:24px;padding:28px;max-width:380px;width:100%;text-align:center}
+.btn{display:block;width:100%;box-sizing:border-box;padding:14px 16px;border-radius:16px;background:#2563eb;color:#fff;font-weight:800;font-size:15px;text-decoration:none;border:2px solid #0f172a;border-bottom:4px solid #0f172a;margin-top:18px}
+.sub{font-size:13px;color:#64748b;margin-top:8px;line-height:1.5}</style></head>
+<body><div class="card">
+<div style="font-size:40px">🦊✓</div>
+<h2 style="margin:8px 0 4px">Google 帳號驗證成功！</h2>
+<div class="sub">${escapeHtml(userInfo.email)}<br>正自動跳回 Venu 4 Coach App...</div>
+<a class="btn" href="${escapedUrl}">立即返回 Venu 4 Coach →</a>
+</div></body></html>`);
+      }
+
+      return Response.redirect(destStr, 302);
     }
 
     const consentId = randomBase64Url(20);
@@ -679,7 +817,7 @@ button{width:100%;padding:11px;border-radius:8px;border:0;font-weight:600;cursor
         clientName: existing.clientName,
         scope: existing.scopes.join(' '),
       });
-      return json(pair, env);
+      return json({ ...pair, user_email: existing.email }, env);
     }
 
     if (grantType === 'authorization_code') {
@@ -720,7 +858,7 @@ button{width:100%;padding:11px;border-radius:8px;border:0;font-weight:600;cursor
         scope: codeRec.scope,
         redirectUri: codeRec.redirectUri,
       });
-      return json(pair, env);
+      return json({ ...pair, user_email: codeRec.email }, env);
     }
 
     return json({ error: 'unsupported_grant_type' }, env, 400);

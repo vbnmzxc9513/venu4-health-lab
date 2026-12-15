@@ -62,6 +62,8 @@ export interface DashboardBundle {
 export interface ServerConfig {
   baseUrl: string;
   accessToken: string;
+  refreshToken?: string;
+  userEmail?: string;
 }
 
 export interface ServerHealthStatus {
@@ -70,6 +72,7 @@ export interface ServerHealthStatus {
   version?: string;
   garminConfigured?: boolean;
   driveConfigured?: boolean;
+  googleLoginConfigured?: boolean;
   kvConfigured?: boolean;
   coordinatorBound?: boolean;
   oauthEnabled?: boolean;
@@ -160,6 +163,8 @@ export interface LocalVaultRaw {
 
 const LS_BASE_URL = 'venu4_api_base_url';
 const LS_ACCESS_TOKEN = 'venu4_api_access_token';
+const LS_REFRESH_TOKEN = 'venu4_api_refresh_token';
+const LS_USER_EMAIL = 'venu4_user_email';
 const LS_APP_MODE = 'venu4_app_mode';
 const LS_LOCAL_VAULT = 'venu4_local_vault_v1';
 
@@ -168,6 +173,10 @@ const LS_LOCAL_VAULT = 'venu4_local_vault_v1';
  * API_ACCESS_TOKEN is NEVER embedded in build artifacts (security fix for public APK/PWA builds).
  */
 const ENV_API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
+
+export function getDefaultCloudBaseUrl(): string {
+  return ENV_API_BASE;
+}
 
 export function isExplicitDemoQuery(): boolean {
   try {
@@ -181,9 +190,13 @@ export function getServerConfig(): ServerConfig {
   try {
     const storedUrl = localStorage.getItem(LS_BASE_URL);
     const storedToken = localStorage.getItem(LS_ACCESS_TOKEN);
+    const storedRefresh = localStorage.getItem(LS_REFRESH_TOKEN);
+    const storedEmail = localStorage.getItem(LS_USER_EMAIL);
     return {
       baseUrl: (storedUrl !== null ? storedUrl : ENV_API_BASE).trim().replace(/\/$/, ''),
       accessToken: (storedToken ?? '').trim(),
+      refreshToken: (storedRefresh ?? '').trim() || undefined,
+      userEmail: (storedEmail ?? '').trim() || undefined,
     };
   } catch {
     return { baseUrl: ENV_API_BASE, accessToken: '' };
@@ -192,12 +205,15 @@ export function getServerConfig(): ServerConfig {
 
 export function getAppDataMode(): AppDataMode {
   if (isExplicitDemoQuery()) return 'demo';
-  if (getServerConfig().baseUrl) return 'cloud';
   try {
-    if (localStorage.getItem(LS_APP_MODE) === 'local_device') return 'local_device';
+    const storedMode = localStorage.getItem(LS_APP_MODE);
+    if (storedMode === 'local_device') return 'local_device';
+    if (storedMode === 'demo') return 'demo';
   } catch {
     // ignore
   }
+  const cfg = getServerConfig();
+  if (cfg.baseUrl && cfg.accessToken) return 'cloud';
   return 'demo';
 }
 
@@ -262,7 +278,6 @@ export function ensureLocalRecord(records: DailyVaultRecord[], date: string): Da
 
 export function enterLocalDeviceMode(): void {
   try {
-    localStorage.removeItem(LS_BASE_URL);
     localStorage.setItem(LS_APP_MODE, 'local_device');
     if (!localStorage.getItem(LS_LOCAL_VAULT)) {
       saveLocalVaultRaw(createEmptyLocalVault());
@@ -274,7 +289,6 @@ export function enterLocalDeviceMode(): void {
 
 export function enterDemoMode(): void {
   try {
-    localStorage.removeItem(LS_BASE_URL);
     localStorage.setItem(LS_APP_MODE, 'demo');
   } catch {
     // ignore
@@ -307,9 +321,20 @@ export function importLocalVaultJson(jsonText: string): { recordsCount: number }
 export function saveServerConfig(cfg: ServerConfig): void {
   try {
     const cleanUrl = cfg.baseUrl.trim().replace(/\/$/, '');
+    const cleanToken = cfg.accessToken.trim();
     localStorage.setItem(LS_BASE_URL, cleanUrl);
-    localStorage.setItem(LS_ACCESS_TOKEN, cfg.accessToken.trim());
-    if (cleanUrl) {
+    localStorage.setItem(LS_ACCESS_TOKEN, cleanToken);
+    if (cfg.refreshToken) {
+      localStorage.setItem(LS_REFRESH_TOKEN, cfg.refreshToken.trim());
+    } else if (cfg.refreshToken === '') {
+      localStorage.removeItem(LS_REFRESH_TOKEN);
+    }
+    if (cfg.userEmail) {
+      localStorage.setItem(LS_USER_EMAIL, cfg.userEmail.trim());
+    } else if (cfg.userEmail === '') {
+      localStorage.removeItem(LS_USER_EMAIL);
+    }
+    if (cleanUrl && cleanToken) {
       localStorage.setItem(LS_APP_MODE, 'cloud');
     }
   } catch {
@@ -321,6 +346,8 @@ export function clearServerConfig(): void {
   try {
     localStorage.removeItem(LS_BASE_URL);
     localStorage.removeItem(LS_ACCESS_TOKEN);
+    localStorage.removeItem(LS_REFRESH_TOKEN);
+    localStorage.removeItem(LS_USER_EMAIL);
     localStorage.setItem(LS_APP_MODE, 'demo');
   } catch {
     // ignore storage errors
@@ -332,6 +359,61 @@ function authHeaders(tokenOverride?: string): Record<string, string> {
   const h: Record<string, string> = { 'Content-Type': 'application/json' };
   if (token) h['Authorization'] = `Bearer ${token}`;
   return h;
+}
+
+let inFlightRefresh: Promise<boolean> | null = null;
+
+async function tryRefreshAccessToken(): Promise<boolean> {
+  if (inFlightRefresh) return inFlightRefresh;
+  inFlightRefresh = (async () => {
+    const cfg = getServerConfig();
+    if (!cfg.baseUrl || !cfg.refreshToken) return false;
+    try {
+      const res = await fetch(`${cfg.baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          refresh_token: cfg.refreshToken,
+        }),
+      });
+      if (!res.ok) return false;
+      const data = (await res.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        user_email?: string;
+      };
+      if (!data.access_token) return false;
+      saveServerConfig({
+        baseUrl: cfg.baseUrl,
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token ?? cfg.refreshToken,
+        userEmail: data.user_email ?? cfg.userEmail,
+      });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      inFlightRefresh = null;
+    }
+  })();
+  return inFlightRefresh;
+}
+
+async function authorizedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const { baseUrl } = getServerConfig();
+  const buildInit = (): RequestInit => ({
+    ...init,
+    headers: {
+      ...authHeaders(),
+      ...(init.headers as Record<string, string> | undefined),
+    },
+  });
+  let res = await fetch(`${baseUrl}${path}`, buildInit());
+  if (res.status === 401 && (await tryRefreshAccessToken())) {
+    res = await fetch(`${baseUrl}${path}`, buildInit());
+  }
+  return res;
 }
 
 async function readErrorMessage(res: Response): Promise<string> {
@@ -458,10 +540,9 @@ export async function fetchDashboard(): Promise<DashboardBundle> {
   if (mode === 'local_device') {
     return buildLocalBundle(loadLocalVaultRaw(), 'memory_local');
   }
-  const { baseUrl } = getServerConfig();
   let res: Response;
   try {
-    res = await fetch(`${baseUrl}/api/dashboard`, { headers: authHeaders() });
+    res = await authorizedFetch('/api/dashboard');
   } catch (err) {
     throw new ApiRequestError(0, err instanceof Error ? `無法連線伺服器：${err.message}` : '無法連線伺服器');
   }
@@ -484,12 +565,10 @@ export async function postRemote<T = unknown>(
   if (!isRemoteConfigured()) {
     return { localDemo: true, data: null };
   }
-  const { baseUrl } = getServerConfig();
   let res: Response;
   try {
-    res = await fetch(`${baseUrl}${path}`, {
+    res = await authorizedFetch(path, {
       method,
-      headers: authHeaders(),
       body: JSON.stringify(body),
     });
   } catch (err) {
@@ -512,12 +591,10 @@ export async function postCheckinWithConflictHandling(body: {
   forceOverwrite?: boolean;
 }): Promise<CheckinResult> {
   if (!isRemoteConfigured()) return { status: 'local_demo' };
-  const { baseUrl } = getServerConfig();
   let res: Response;
   try {
-    res = await fetch(`${baseUrl}/api/checkin`, {
+    res = await authorizedFetch('/api/checkin', {
       method: 'POST',
-      headers: authHeaders(),
       body: JSON.stringify(body),
     });
   } catch (err) {
