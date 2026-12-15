@@ -68,10 +68,15 @@ export function createEmptyDailyMetrics(date: string, syncedAt = ''): DailyGarmi
       remMinutes: null,
       lightMinutes: null,
       awakeMinutes: null,
+      napMinutes: null,
       score: null,
       bedtimeMinFromMidnight: null,
       waketimeMinFromMidnight: null,
       midSleepMinFromMidnight: null,
+    },
+    heartRateRange: {
+      min: null,
+      max: null,
     },
     stress: {
       avg: null,
@@ -93,6 +98,8 @@ export function createEmptyDailyMetrics(date: string, syncedAt = ''): DailyGarmi
       total: 0,
       workoutSteps: 0,
       neatSteps: 0,
+      distanceMeters: null,
+      floorsAscended: null,
     },
     calories: {
       total: null,
@@ -145,6 +152,8 @@ function recomputeSteps(
     total,
     workoutSteps,
     neatSteps: Math.max(0, total - workoutSteps),
+    distanceMeters: preferNonNull(incomingSteps.distanceMeters, existingSteps.distanceMeters),
+    floorsAscended: preferNonNull(incomingSteps.floorsAscended, existingSteps.floorsAscended),
   };
 }
 
@@ -193,6 +202,7 @@ export function mergeGarminMetrics(
       remMinutes: preferNonNull(incoming.sleep.remMinutes, existing.sleep.remMinutes),
       lightMinutes: preferNonNull(incoming.sleep.lightMinutes, existing.sleep.lightMinutes),
       awakeMinutes: preferNonNull(incoming.sleep.awakeMinutes, existing.sleep.awakeMinutes),
+      napMinutes: preferNonNull(incoming.sleep.napMinutes, existing.sleep.napMinutes),
       score: preferNonNull(incoming.sleep.score, existing.sleep.score),
       bedtimeMinFromMidnight: preferNonNull(
         incoming.sleep.bedtimeMinFromMidnight,
@@ -206,6 +216,10 @@ export function mergeGarminMetrics(
         incoming.sleep.midSleepMinFromMidnight,
         existing.sleep.midSleepMinFromMidnight
       ),
+    },
+    heartRateRange: {
+      min: preferNonNull(incoming.heartRateRange?.min, existing.heartRateRange?.min),
+      max: preferNonNull(incoming.heartRateRange?.max, existing.heartRateRange?.max),
     },
     stress: {
       avg: preferNonNull(incoming.stress.avg, existing.stress.avg),

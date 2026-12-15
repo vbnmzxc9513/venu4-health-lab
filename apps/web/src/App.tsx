@@ -30,6 +30,7 @@ import { AgentHub } from './components/AgentHub';
 import { AnalyticsView, type AnalyticsSubView } from './components/AnalyticsView';
 import { ConflictModal } from './components/ConflictModal';
 import { DailyQuestSheet } from './components/DailyQuestSheet';
+import { DataVaultView } from './components/DataVaultView';
 import { FOX_AVATAR_SRC, FoxMascot } from './components/FoxMascot';
 import { SettingsDrawer, type SettingsTabId } from './components/SettingsDrawer';
 import { SportsView } from './components/SportsView';
@@ -40,7 +41,7 @@ import {
 } from './native/googleAuth';
 import { isAndroidNativeRuntime, syncFromNativeHealthConnect } from './native/healthConnect';
 
-type TabId = 'today' | 'sports' | 'trends' | 'agent';
+type TabId = 'today' | 'data' | 'sports' | 'trends' | 'agent';
 
 const LIGHT_COPY: Record<
   ReadinessLight,
@@ -794,9 +795,10 @@ export default function App() {
 
   const NAV_ITEMS: Array<{ id: TabId; icon: string; label: string; badge?: number }> = [
     { id: 'today', icon: '🏠', label: '今日' },
+    { id: 'data', icon: '📊', label: '數據' },
     { id: 'sports', icon: '🏃', label: '運動' },
     { id: 'trends', icon: '📈', label: '趨勢' },
-    { id: 'agent', icon: '🤖', label: 'AI 教練' },
+    { id: 'agent', icon: '🤖', label: 'AI' },
   ];
 
   const dataMode = getAppDataMode();
@@ -900,7 +902,7 @@ export default function App() {
         )}
 
         {/* Desktop Pill Nav */}
-        <nav className="hidden md:grid grid-cols-4 gap-2">
+        <nav className="hidden md:grid grid-cols-5 gap-2">
           {NAV_ITEMS.map((item) => (
             <button
               key={item.id}
@@ -1274,7 +1276,18 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 2: SPORTS HUB (Running / Badminton / Strength + Dual-Track Load) */}
+        {/* TAB 2: FULL DAILY DATA PAGE (Steps, Calories, Battery, Stress, Sleep, HR, Workouts, Sensors) */}
+        {tab === 'data' && (
+          <DataVaultView
+            bundle={bundle}
+            onOpenSettings={() => {
+              setSettingsTab('connect');
+              setSettingsOpen(true);
+            }}
+          />
+        )}
+
+        {/* TAB 3: SPORTS HUB (Running / Badminton / Strength + Dual-Track Load) */}
         {tab === 'sports' && (
           <SportsView
             bundle={bundle}
@@ -1284,7 +1297,7 @@ export default function App() {
           />
         )}
 
-        {/* TAB 3: INSIGHTS (Autonomic / Sleep / Behavior / Body) */}
+        {/* TAB 4: INSIGHTS (Autonomic / Sleep / Behavior / Body) */}
         {tab === 'trends' && (
           <AnalyticsView
             bundle={bundle}
@@ -1295,7 +1308,7 @@ export default function App() {
           />
         )}
 
-        {/* TAB 4: AI COACH */}
+        {/* TAB 5: AI COACH */}
         {tab === 'agent' && (
           <AgentHub
             bundle={bundle}
@@ -1305,9 +1318,9 @@ export default function App() {
         )}
       </div>
 
-      {/* Mobile Bottom 4-Tab Nav */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--card)] border-t-[2.5px] border-[var(--border)] px-3 pt-2 pb-safe">
-        <div className="max-w-lg mx-auto grid grid-cols-4 gap-1.5">
+      {/* Mobile Bottom 5-Tab Nav */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--card)] border-t-[2.5px] border-[var(--border)] px-2 pt-2 pb-safe">
+        <div className="max-w-lg mx-auto grid grid-cols-5 gap-1">
           {NAV_ITEMS.map((item) => {
             const active = tab === item.id;
             return (

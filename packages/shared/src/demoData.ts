@@ -261,10 +261,15 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
           remMinutes: tst !== null ? Math.round(tst * 0.22) : null,
           lightMinutes: tst !== null ? Math.round(tst * 0.55) : null,
           awakeMinutes: tst !== null ? Math.round(tst * 0.05) : null,
+          napMinutes: dow === 0 ? 25 : 0,
           score: tst !== null ? Math.min(95, Math.max(52, Math.round(78 - (hadAlcohol ? 16 : 0) + (r - 0.5) * 10))) : null,
           bedtimeMinFromMidnight: midSleep !== null && tst !== null ? Math.round(midSleep - tst / 2) : null,
           waketimeMinFromMidnight: midSleep !== null && tst !== null ? Math.round(midSleep + tst / 2) : null,
           midSleepMinFromMidnight: midSleep,
+        },
+        heartRateRange: {
+          min: isMissingNight ? null : Math.max(44, Math.round(rhr - 3)),
+          max: workouts.length > 0 ? Math.max(...workouts.map((w) => w.maxHr ?? 150)) : Math.round(112 + r * 14),
         },
         stress: {
           avg: Math.round(27 + (hadOvertime ? 7 : 0) + (r - 0.5) * 6),
@@ -285,6 +290,8 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
           total: neatSteps + workoutSteps,
           workoutSteps,
           neatSteps,
+          distanceMeters: Math.round((neatSteps + workoutSteps) * 0.76),
+          floorsAscended: Math.round(6 + r * 10),
         },
         calories: (() => {
           const bmr = 1660;

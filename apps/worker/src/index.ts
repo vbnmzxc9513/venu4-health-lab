@@ -205,7 +205,7 @@ export default {
           {
             ok: true,
             service: 'venu4-health-lab-worker',
-            version: '0.10.0',
+            version: '0.11.0',
             garminConfigured: Boolean(env.GARMIN_PERSONAL_API_KEY),
             driveConfigured,
             googleLoginConfigured,
@@ -237,7 +237,7 @@ export default {
           return jsonResponse(
             {
               name: 'venu4-health-lab-mcp',
-              version: '0.10.0',
+              version: '0.11.0',
               transport: 'streamable-http',
               status: 'ready',
               authenticatedAs: authCheck.subject,

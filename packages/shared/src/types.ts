@@ -156,12 +156,19 @@ export interface DailyGarminMetrics {
     remMinutes: number | null;
     lightMinutes: number | null;
     awakeMinutes: number | null;
+    /** Daytime nap minutes from Garmin Daily Sleep (napTimeSeconds) */
+    napMinutes?: number | null;
     score: number | null;
     /** Minutes relative to midnight (e.g. -30 = 23:30, +420 = 07:00) */
     bedtimeMinFromMidnight: number | null;
     waketimeMinFromMidnight: number | null;
     /** Mid-sleep point in minutes after midnight (e.g. 210 = 03:30) */
     midSleepMinFromMidnight: number | null;
+  };
+  /** Daily min & max heart rate (bpm) from Garmin Daily Heart Rate */
+  heartRateRange?: {
+    min: number | null;
+    max: number | null;
   };
   stress: {
     avg: number | null;
@@ -184,6 +191,10 @@ export interface DailyGarminMetrics {
     workoutSteps: number;
     /** True NEAT = max(0, total - workoutSteps) */
     neatSteps: number;
+    /** Daily total walking/running distance in meters from Garmin User Summary */
+    distanceMeters?: number | null;
+    /** Daily floors climbed from Garmin User Summary */
+    floorsAscended?: number | null;
   };
   /** Daily energy expenditure from Garmin User Summary (kcal) */
   calories?: {

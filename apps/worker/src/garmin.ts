@@ -705,6 +705,18 @@ export class GarminPersonalApiClient {
               Math.round(asNullableNumber(summaryResp?.vigorousIntensityMinutes) ?? 0)
             );
 
+            const minHr =
+              asNullableNumber(hrResp?.minHeartRate) ??
+              asNullableNumber(summaryResp?.minHeartRate);
+            const maxHr =
+              asNullableNumber(hrResp?.maxHeartRate) ??
+              asNullableNumber(summaryResp?.maxHeartRate);
+            const totalDistanceM = asNullableNumber(summaryResp?.totalDistanceMeters);
+            const floorsAscended = asNullableNumber(summaryResp?.floorsAscended);
+            const napMinutes =
+              secondsToNullableMinutes(dto.napTimeSeconds) ??
+              secondsToNullableMinutes(sleepResp?.napTimeSeconds);
+
             const metric: DailyGarminMetrics = {
               date: d,
               syncedAt: new Date().toISOString(),
@@ -723,11 +735,16 @@ export class GarminPersonalApiClient {
                 remMinutes: dto.remSleepSeconds ? Math.round(Number(dto.remSleepSeconds) / 60) : null,
                 lightMinutes: dto.lightSleepSeconds ? Math.round(Number(dto.lightSleepSeconds) / 60) : null,
                 awakeMinutes: dto.awakeSleepSeconds ? Math.round(Number(dto.awakeSleepSeconds) / 60) : null,
+                napMinutes,
                 score:
                   (dto.sleepScores as { overall?: { value?: number } } | undefined)?.overall?.value ?? null,
                 bedtimeMinFromMidnight: timing.bedtimeMinFromMidnight,
                 waketimeMinFromMidnight: timing.waketimeMinFromMidnight,
                 midSleepMinFromMidnight: timing.midSleepMinFromMidnight,
+              },
+              heartRateRange: {
+                min: minHr !== null ? Math.round(minHr) : null,
+                max: maxHr !== null ? Math.round(maxHr) : null,
               },
               stress: {
                 avg:
@@ -756,6 +773,8 @@ export class GarminPersonalApiClient {
                 total: totalSteps,
                 workoutSteps,
                 neatSteps: Math.max(0, totalSteps - workoutSteps),
+                distanceMeters: totalDistanceM !== null ? Math.round(totalDistanceM) : null,
+                floorsAscended: floorsAscended !== null ? Math.round(floorsAscended) : null,
               },
               calories: {
                 total: totalKcal !== null ? Math.round(totalKcal) : null,
