@@ -286,6 +286,18 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
           workoutSteps,
           neatSteps,
         },
+        calories: (() => {
+          const bmr = 1660;
+          const workoutKcal = workouts.reduce((s, w) => s + (w.activeCalories ?? 0), 0);
+          const neatKcal = Math.round(neatSteps * 0.036);
+          const active = workoutKcal + neatKcal;
+          return { total: bmr + active, active, bmr };
+        })(),
+        intensityMinutes: (() => {
+          const mod = workouts.length > 0 ? 18 : 6;
+          const vig = dow === 3 ? 28 : dow === 4 ? 16 : dow === 1 ? 8 : 0;
+          return { moderate: mod, vigorous: vig, totalWeighted: mod + vig * 2 };
+        })(),
         weightKg,
         workouts,
       },

@@ -151,6 +151,12 @@ export function buildExpertPrompt(input: PromptBuildInput): string {
     lines.push(
       `- 重訓（近 ${sportBreakdown.windowDays} 天）：${strength.sessions} 次 | 週均有效組數 ${strength.weeklySets} 組 | 均 RIR ${strength.avgRir ?? '—'} | sRPE ${strength.srpeTotalAu} AU | 近 72h 肌群：${strength.recentMuscleGroups72h.join('、') || '無紀錄'}`
     );
+    if (sportBreakdown.dailyEnergy) {
+      const e = sportBreakdown.dailyEnergy;
+      lines.push(
+        `- 熱量與活動量：7d 日均總消耗 ${e.avgTotalKcal7d ?? '—'} kcal（活動 ${e.avgActiveKcal7d ?? '—'} / 基礎代謝 ${e.avgBmrKcal7d ?? '—'}）| 本週 WHO 中高強度活動 ${e.weeklyIntensityMinutes} / 150 分鐘`
+      );
+    }
     if (sportBreakdown.lowerBodyOverlapWarning) {
       lines.push(`- ⚠ 下肢負荷重疊提醒：${sportBreakdown.lowerBodyOverlapWarning}`);
     }

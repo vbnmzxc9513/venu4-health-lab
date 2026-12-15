@@ -115,6 +115,11 @@ export function renderLatestBriefingMarkdown(state: VaultState): string {
     `- **雙軌負荷**：軌道 A (sRPE-TL) 週 ${latestSrpe.weeklyTotalAu} AU / Uncoupled ACWR ${latestSrpe.uncoupledAcwr?.toFixed(2) ?? '校準中'}；軌道 B (有氧 hrTSS) CTL ${latestPmc.ctl42d} / ATL ${latestPmc.atl7d} / TSB ${latestPmc.tsb}`,
     triSportLine,
     ...(sportBreakdown.lowerBodyOverlapWarning ? [`- **下肢負荷提醒**：${sportBreakdown.lowerBodyOverlapWarning}`] : []),
+    ...(sportBreakdown.dailyEnergy && sportBreakdown.dailyEnergy.avgTotalKcal7d !== null
+      ? [
+          `- **每日熱量與 WHO 週強度**：7d 日均總消耗 ${sportBreakdown.dailyEnergy.avgTotalKcal7d} kcal（活動 ${sportBreakdown.dailyEnergy.avgActiveKcal7d ?? '—'} / 基礎代謝 ${sportBreakdown.dailyEnergy.avgBmrKcal7d ?? '—'}）| 本週中高強度 ${sportBreakdown.dailyEnergy.weeklyIntensityMinutes} / ${sportBreakdown.dailyEnergy.weeklyIntensityGoal} 分`,
+        ]
+      : []),
     `- **體態與真實 NEAT**：EWMA ${body.ewma7dKg ?? '—'} kg (${body.weeklyChangePct ?? '—'}%/wk) | 真實 NEAT ${body.avgNeatSteps14d ?? '—'} 步/日`,
     '',
     '## 近 14 日摘要表',

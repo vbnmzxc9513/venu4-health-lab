@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  estimateAutoWorkoutSrpe,
   getTodayInTimezone,
   isEffectiveValidNight,
   shiftIsoDate,
@@ -8,6 +9,7 @@ import {
   type HealthEvent,
   type PhysiologyProfile,
   type ReadinessLight,
+  type SrpeLoadDay,
   type WorkoutSummary,
 } from '@venu4/shared';
 import {
@@ -40,36 +42,81 @@ const LIGHT_COPY: Record<
   { headline: string; shortTip: string; barColor: string; defaultEnergy: number }
 > = {
   green: {
-    headline: '狀態綠燈 · 可衝強度',
-    shortTip: '適合強度跑、羽球或重訓推進',
+    headline: '今天狀態很好 · 適合推進訓練',
+    shortTip: '跑步、羽球或重訓都能放心上強度',
     barColor: 'var(--success)',
     defaultEnergy: 88,
   },
   yellow: {
-    headline: '穩步推進 · 控制負荷',
-    shortTip: '降階 20% · 輕鬆有氧或留 2 RIR',
+    headline: '穩步節奏 · 適度控制強度',
+    shortTip: '建議輕鬆有氧或重訓多留一點餘力',
     barColor: 'var(--warning)',
     defaultEnergy: 65,
   },
   red: {
-    headline: '優先充電 · 減量恢復',
-    shortTip: '今日以睡眠、補水與伸展為主',
+    headline: '身體偏累 · 優先充電恢復',
+    shortTip: '今天以早睡、補水與輕鬆伸展為主',
     barColor: 'var(--error)',
     defaultEnergy: 35,
   },
   calibrating: {
-    headline: '小狐狸校準基線中',
-    shortTip: '持續記錄建立你的個人健康基線',
+    headline: '小狐狸正在認識你的體質',
+    shortTip: '戴著手錶幾天後就能精準給建議',
     barColor: 'var(--primary)',
     defaultEnergy: 55,
   },
   partial_missing: {
-    headline: '昨夜紀錄不完整',
-    shortTip: '點下方補填體感或同步手錶數據',
+    headline: '昨夜手錶紀錄不完整',
+    shortTip: '點下方 3 秒打卡或重新同步手錶',
     barColor: 'var(--primary)',
     defaultEnergy: 50,
   },
 };
+
+function getHrvPlainStatus(
+  point: DashboardBundle['hrvSeries'][number] | null
+): { label: string; color: string } {
+  if (!point || point.hrvMs === null || point.quadrant === 'missing_data') {
+    return { label: '昨夜未記錄', color: 'var(--muted)' };
+  }
+  if (point.swcLowMs === null) {
+    return { label: '認識你中', color: 'var(--primary)' };
+  }
+  switch (point.quadrant) {
+    case 'q1_positive_adaptation':
+      return { label: '充飽電', color: 'var(--success)' };
+    case 'swc_homeostasis':
+      return { label: '正常穩態', color: 'var(--success)' };
+    case 'q2_sympathetic_load':
+      return { label: '壓力偏高', color: 'var(--error)' };
+    case 'q3a_parasympathetic_nfor':
+      return { label: '疲勞緊繃', color: 'var(--warning)' };
+    case 'q3b_parasympathetic_saturation':
+      return { label: '恢復偏低', color: 'var(--warning)' };
+    case 'q_artifact_coactivation':
+      return { label: '波動偏大', color: 'var(--warning)' };
+    default:
+      return { label: '正常穩態', color: 'var(--success)' };
+  }
+}
+
+function getLoadPlainStatus(
+  srpe: SrpeLoadDay | null
+): { label: string; sub: string; color: string } {
+  if (!srpe) return { label: '休息恢復', sub: '本週 0 AU', color: 'var(--muted)' };
+  if (srpe.uncoupledAcwr !== null) {
+    const v = srpe.uncoupledAcwr;
+    const sub = `負荷比 ${v.toFixed(2)}`;
+    if (v > 1.5) return { label: '過量偏高', sub, color: 'var(--error)' };
+    if (v > 1.3) return { label: '略微偏高', sub, color: 'var(--warning)' };
+    if (v >= 0.8) return { label: '安全推進', sub, color: 'var(--success)' };
+    return { label: '偏輕鬆', sub, color: 'var(--primary)' };
+  }
+  if (srpe.weeklyTotalAu > 0) {
+    return { label: '穩步累積', sub: `本週 ${srpe.weeklyTotalAu} AU`, color: 'var(--primary)' };
+  }
+  return { label: '休息恢復', sub: '本週 0 AU', color: 'var(--muted)' };
+}
 
 export default function App() {
   const [bundle, setBundle] = useState<DashboardBundle | null>(null);
@@ -125,7 +172,7 @@ export default function App() {
       setPainLocation(existingCtx.painFlag?.location ?? '');
       setPainSeverity(existingCtx.painFlag?.severity ?? 3);
     } else {
-      setSrpe(w.type === 'badminton' ? 7 : w.type === 'strength' ? 7 : 5);
+      setSrpe(Math.max(3, estimateAutoWorkoutSrpe(w)));
       setMuscleGroups([]);
       setRir(2);
       setTotalSetsInput(w.totalSets !== undefined ? String(w.totalSets) : '');
@@ -149,9 +196,9 @@ export default function App() {
     }
     setSelectedTags(latest?.behaviors.map((b) => b.tag) ?? []);
     const recentWorkouts = data.records
-      .slice(-3)
+      .slice(-7)
       .reverse()
-      .flatMap((r) => r.garmin.workouts);
+      .flatMap((r) => r.garmin.workouts.filter((w) => w.durationMinutes >= 3));
     const firstPending = data.sportBreakdown?.pendingSrpeWorkouts[0];
     const targetWorkout =
       (firstPending && recentWorkouts.find((w) => w.id === firstPending.activityId)) ??
@@ -223,13 +270,14 @@ export default function App() {
   const activeExp = bundle.experiments.find((e) => e.status === 'active');
 
   const recent7Records = bundle.records.slice(-7);
-  const recent3Workouts = [...bundle.records.slice(-3)].reverse().flatMap((r) => r.garmin.workouts);
-  const allRecentWorkouts = [...recent7Records].reverse().flatMap((r) => r.garmin.workouts);
+  const allRecentWorkouts = [...recent7Records]
+    .reverse()
+    .flatMap((r) => r.garmin.workouts.filter((w) => w.durationMinutes >= 3));
   const loggedWorkoutIds = new Set(
     recent7Records.flatMap((r) => r.workoutContexts.map((c) => c.activityId))
   );
   const activeWorkout =
-    allRecentWorkouts.find((w) => w.id === selectedActivityId) ?? recent3Workouts[0] ?? null;
+    allRecentWorkouts.find((w) => w.id === selectedActivityId) ?? allRecentWorkouts[0] ?? null;
 
   const refreshDemoLocal = (mutator: (draft: DashboardBundle) => void) => {
     const cloned = structuredClone(bundle);
@@ -302,13 +350,19 @@ export default function App() {
     }
   };
 
-  const handleSaveHooper = async () => {
+  const handleSaveHooper = async (overrideHooper?: {
+    sleep: number;
+    stress: number;
+    fatigue: number;
+    doms: number;
+  }) => {
     setApiError(null);
+    const payloadHooper = overrideHooper ?? hooper;
     const behaviors = selectedTags.map((tag) => ({ behaviorDate: prevDate, tag }));
     try {
       const res = await postCheckinWithConflictHandling({
         morningDate: activeMorningDate,
-        hooper,
+        hooper: payloadHooper,
         behaviors,
         replaceBehaviors: true,
         writtenBy: 'web_ui',
@@ -318,7 +372,7 @@ export default function App() {
       if (res.status === 'conflict') {
         setConflictModal({
           payload: res.payload,
-          localHooper: { ...hooper },
+          localHooper: { ...payloadHooper },
           localBehaviors: behaviors,
         });
         return;
@@ -330,8 +384,12 @@ export default function App() {
           const now = new Date().toISOString();
           rec.hooper = {
             morningDate: rec.date,
-            ...hooper,
-            total: hooper.sleep + hooper.stress + hooper.fatigue + hooper.doms,
+            ...payloadHooper,
+            total:
+              payloadHooper.sleep +
+              payloadHooper.stress +
+              payloadHooper.fatigue +
+              payloadHooper.doms,
             writtenBy: 'web_ui',
             updatedAt: now,
             version: (rec.hooper?.version ?? 0) + 1,
@@ -348,6 +406,7 @@ export default function App() {
         const fresh = await fetchDashboard();
         hydrateUiFromBundle(fresh);
       }
+      setSyncNotice('今日狀態已打卡完成 ✓');
     } catch (err) {
       setApiError(err instanceof Error ? err.message : '儲存體感失敗');
       throw err;
@@ -663,12 +722,30 @@ export default function App() {
     )
   );
 
-  // Cohesive Daily Quest status
+  // Cohesive Daily Quest status (1-tap 3-second mood check-in; workouts are auto-estimated!)
   const hooperDone = Boolean(latestRec?.hooper);
-  const pendingSrpeCount = bundle.sportBreakdown?.pendingSrpeWorkouts.length ?? 0;
-  const questTotalSteps = pendingSrpeCount > 0 || recent3Workouts.length > 0 ? 2 : 1;
-  const questDoneSteps =
-    (hooperDone ? 1 : 0) + (questTotalSteps === 2 && pendingSrpeCount === 0 ? 1 : 0);
+  const hrvPlain = getHrvPlainStatus(latestHrv);
+  const loadPlain = getLoadPlainStatus(latestSrpe);
+  const dailyEnergy = bundle.sportBreakdown?.dailyEnergy;
+  const displayCalories =
+    dailyEnergy?.latestTotalKcal ?? dailyEnergy?.avgTotalKcal7d ?? null;
+  const displayActiveKcal =
+    dailyEnergy?.latestActiveKcal ?? dailyEnergy?.avgActiveKcal7d ?? null;
+  const whoPct = dailyEnergy
+    ? Math.min(100, Math.round((dailyEnergy.weeklyIntensityMinutes / dailyEnergy.weeklyIntensityGoal) * 100))
+    : 0;
+
+  const sleepHoursText =
+    latestRec?.garmin.sleep.totalMinutes && validLatest
+      ? `${(latestRec.garmin.sleep.totalMinutes / 60).toFixed(1)}h`
+      : null;
+
+  const heroPlainSummaryParts: string[] = [];
+  if (sleepHoursText) heroPlainSummaryParts.push(`昨夜睡 ${sleepHoursText}`);
+  if (latestHrv?.hrvMs !== null && latestHrv?.hrvMs !== undefined) {
+    heroPlainSummaryParts.push(`恢復力${hrvPlain.label}`);
+  }
+  if (latestHrv?.rhr) heroPlainSummaryParts.push(`靜息心率 ${latestHrv.rhr}`);
 
   const openQuest = (initial: 'hooper' | 'srpe', targetW?: WorkoutSummary) => {
     if (targetW) hydrateWorkoutForm(targetW, bundle);
@@ -678,7 +755,7 @@ export default function App() {
 
   const NAV_ITEMS: Array<{ id: TabId; icon: string; label: string; badge?: number }> = [
     { id: 'today', icon: '🏠', label: '今日' },
-    { id: 'sports', icon: '🏃', label: '運動', badge: pendingSrpeCount > 0 ? pendingSrpeCount : undefined },
+    { id: 'sports', icon: '🏃', label: '運動' },
     { id: 'trends', icon: '📈', label: '趨勢' },
     { id: 'agent', icon: '🤖', label: 'AI 教練' },
   ];
@@ -851,7 +928,7 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 1: TODAY — Crisp Fox Hero + Single Quest CTA + 3 Stat Tiles + Tri-Sport Strip */}
+        {/* TAB 1: TODAY — Crisp Fox Hero + 3-Sec Check-in + 2x2 Plain-Chinese Grid + WHO Bar + Tri-Sport */}
         {tab === 'today' && (
           <div className="space-y-4">
             {/* Hero Fox Energy Card */}
@@ -863,8 +940,8 @@ export default function App() {
 
                 <div className="flex-1 w-full space-y-3 text-center sm:text-left">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-black tracking-wider text-[var(--muted)] uppercase">
-                      ENERGY
+                    <span className="text-xs font-black tracking-wider text-[var(--muted)]">
+                      今日體力值
                     </span>
                     <button
                       type="button"
@@ -872,6 +949,7 @@ export default function App() {
                         setInfoSheet({
                           title: '今日生理判讀詳情',
                           body:
+                            '💡 白話小抄：HRV（心率變異度）代表身體的恢復力與抗壓餘裕，只跟自己平常比，越高代表越放鬆。\n\n' +
                             bundle.readiness.prescription +
                             '\n\n' +
                             bundle.readiness.signals.map((s) => `• ${s.title}：${s.detail}`).join('\n') +
@@ -903,12 +981,16 @@ export default function App() {
                     />
                   </div>
 
-                  <div className="space-y-0.5 pt-0.5">
+                  <div className="space-y-1 pt-0.5">
                     <div className="text-lg font-black tracking-tight">
                       {isEmptyLocal ? '歡迎！開始你的第一筆紀錄' : lightStyle.headline}
                     </div>
                     <p className="text-xs font-bold text-[var(--muted)]">
-                      {isEmptyLocal ? '先同步手機 Health Connect 或做一次體感打卡' : lightStyle.shortTip}
+                      {isEmptyLocal
+                        ? '先同步手機 Health Connect 或做一次 3 秒打卡'
+                        : heroPlainSummaryParts.length > 0
+                          ? heroPlainSummaryParts.join(' · ')
+                          : lightStyle.shortTip}
                     </p>
                   </div>
                 </div>
@@ -939,101 +1021,148 @@ export default function App() {
               </div>
             )}
 
-            {/* Single Cohesive Daily Quest CTA */}
+            {/* Single Cohesive 3-Second Daily Check-in CTA (Zero Workout Nagging) */}
             <button
               type="button"
-              onClick={() => openQuest(!hooperDone ? 'hooper' : 'srpe')}
+              onClick={() => openQuest('hooper')}
               className={`btn-3d w-full py-4 px-5 text-sm sm:text-base justify-between ${
-                questDoneSteps >= questTotalSteps
-                  ? 'btn-3d-green'
-                  : hooperDone && pendingSrpeCount > 0
-                    ? 'btn-3d-orange'
-                    : 'btn-3d-primary'
+                hooperDone ? 'btn-3d-green' : 'btn-3d-primary'
               }`}
             >
               <span className="flex items-center gap-2.5">
-                <span className="text-xl">
-                  {questDoneSteps >= questTotalSteps
-                    ? '🎉'
-                    : hooperDone && pendingSrpeCount > 0
-                      ? '🏸'
-                      : '⏱️'}
-                </span>
-                <span>
-                  {questDoneSteps >= questTotalSteps
-                    ? '今日任務已完成'
-                    : !hooperDone && pendingSrpeCount > 0
-                      ? `每日任務：體感打卡 ＋ ${pendingSrpeCount} 筆 sRPE`
-                      : hooperDone && pendingSrpeCount > 0
-                        ? `補填 ${pendingSrpeCount} 筆運動 sRPE`
-                        : '每日任務：30 秒晨間體感打卡'}
-                </span>
+                <span className="text-xl">{hooperDone ? '🎉' : '⚡'}</span>
+                <span>{hooperDone ? '今日狀態已打卡' : '3 秒記錄今日狀態'}</span>
               </span>
-              <span className="px-2.5 py-0.5 rounded-full bg-black/15 text-xs font-black tabular-nums">
-                {questDoneSteps}/{questTotalSteps} →
+              <span className="px-2.5 py-0.5 rounded-full bg-black/15 text-xs font-black">
+                {hooperDone ? '微調 →' : '1 鍵打卡 →'}
               </span>
             </button>
 
-            {/* 3 Clean Big-Number Stat Tiles */}
-            <section className="grid grid-cols-3 gap-2.5 sm:gap-3">
-              {/* HRV */}
+            {/* 2x2 Plain-Chinese Big-Number Stat Grid */}
+            <section className="grid grid-cols-2 gap-2.5 sm:gap-3">
+              {/* 1. Daily Calories */}
+              <button
+                type="button"
+                onClick={() => {
+                  setTrendSub('body');
+                  setTab('trends');
+                }}
+                className="cartoon-card p-4 text-left space-y-1.5 cursor-pointer hover:border-[var(--fox)] transition-colors"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-extrabold text-[var(--muted)]">🔥 今日消耗</span>
+                  <span className="text-[10px] font-black text-[var(--muted)]">kcal</span>
+                </div>
+                <div className="text-2xl font-black tabular-nums leading-none">
+                  {displayCalories !== null ? displayCalories.toLocaleString() : '—'}
+                </div>
+                <div className="text-[11px] font-extrabold text-[var(--fox)] tabular-nums">
+                  {displayActiveKcal !== null
+                    ? `活動 +${displayActiveKcal.toLocaleString()} kcal`
+                    : dailyEnergy?.avgTotalKcal7d
+                      ? `7日均 ${dailyEnergy.avgTotalKcal7d.toLocaleString()}`
+                      : '同步手錶查看'}
+                </div>
+              </button>
+
+              {/* 2. Recovery (HRV) with Plain-Chinese Status */}
               <button
                 type="button"
                 onClick={() => {
                   setTrendSub('autonomic');
                   setTab('trends');
                 }}
-                className="cartoon-card p-3.5 text-center space-y-1 cursor-pointer hover:border-[var(--error)] transition-colors"
+                className="cartoon-card p-4 text-left space-y-1.5 cursor-pointer hover:border-[var(--error)] transition-colors"
               >
-                <div className="text-2xl">❤️</div>
-                <div className="text-[11px] font-extrabold text-[var(--muted)]">HRV</div>
-                <div className="text-xl sm:text-2xl font-black tabular-nums leading-none">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-extrabold text-[var(--muted)]">❤️ 恢復力 (HRV)</span>
+                  <span className="text-[10px] font-black text-[var(--muted)]">ms</span>
+                </div>
+                <div className="text-2xl font-black tabular-nums leading-none">
                   {latestHrv?.hrvMs ?? '—'}
                 </div>
-                <div className="text-[10px] font-extrabold text-[var(--muted)] tabular-nums">
-                  {latestHrv?.rhr ? `RHR ${latestHrv.rhr}` : 'ms'}
+                <div
+                  className="text-[11px] font-black"
+                  style={{ color: hrvPlain.color }}
+                >
+                  {hrvPlain.label}
+                  {latestHrv?.rhr ? ` · 心率 ${latestHrv.rhr}` : ''}
                 </div>
               </button>
 
-              {/* Sleep */}
+              {/* 3. Sleep Duration + Garmin Sleep Score */}
               <button
                 type="button"
                 onClick={() => {
                   setTrendSub('sleep');
                   setTab('trends');
                 }}
-                className="cartoon-card p-3.5 text-center space-y-1 cursor-pointer hover:border-[var(--chart-6)] transition-colors"
+                className="cartoon-card p-4 text-left space-y-1.5 cursor-pointer hover:border-[var(--chart-6)] transition-colors"
               >
-                <div className="text-2xl">🌙</div>
-                <div className="text-[11px] font-extrabold text-[var(--muted)]">睡眠</div>
-                <div className="text-xl sm:text-2xl font-black tabular-nums leading-none">
-                  {latestRec?.garmin.sleep.totalMinutes && validLatest
-                    ? `${(latestRec.garmin.sleep.totalMinutes / 60).toFixed(1)}h`
-                    : '—'}
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-extrabold text-[var(--muted)]">🌙 昨夜睡眠</span>
+                  <span className="text-[10px] font-black text-[var(--muted)]">
+                    {latestRec?.garmin.sleep.score ? `評分 ${latestRec.garmin.sleep.score}` : '時長'}
+                  </span>
                 </div>
-                <div className="text-[10px] font-extrabold text-[var(--muted)] tabular-nums">
-                  債 {(bundle.sleep.tier1.asymmetricSleepDebtMinutes / 60).toFixed(1)}h
+                <div className="text-2xl font-black tabular-nums leading-none">
+                  {sleepHoursText ?? '—'}
+                </div>
+                <div className="text-[11px] font-extrabold text-[var(--muted)] tabular-nums">
+                  睡眠債 {(bundle.sleep.tier1.asymmetricSleepDebtMinutes / 60).toFixed(1)}h
                 </div>
               </button>
 
-              {/* Load */}
+              {/* 4. Training Pace (Plain-Chinese Load Verdict) */}
               <button
                 type="button"
                 onClick={() => setTab('sports')}
-                className="cartoon-card p-3.5 text-center space-y-1 cursor-pointer hover:border-[var(--warning)] transition-colors"
+                className="cartoon-card p-4 text-left space-y-1.5 cursor-pointer hover:border-[var(--primary)] transition-colors"
               >
-                <div className="text-2xl">🔥</div>
-                <div className="text-[11px] font-extrabold text-[var(--muted)]">負荷比</div>
-                <div className="text-xl sm:text-2xl font-black tabular-nums leading-none">
-                  {latestSrpe?.uncoupledAcwr !== null && latestSrpe?.uncoupledAcwr !== undefined
-                    ? latestSrpe.uncoupledAcwr.toFixed(2)
-                    : '—'}
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-extrabold text-[var(--muted)]">⚡ 訓練節奏</span>
+                  <span className="text-[10px] font-black text-[var(--muted)]">自動算</span>
                 </div>
-                <div className="text-[10px] font-extrabold text-[var(--muted)] tabular-nums">
-                  {latestSrpe?.weeklyTotalAu ?? 0} AU
+                <div
+                  className="text-xl font-black leading-none pt-0.5"
+                  style={{ color: loadPlain.color }}
+                >
+                  {loadPlain.label}
+                </div>
+                <div className="text-[11px] font-extrabold text-[var(--muted)] tabular-nums">
+                  {loadPlain.sub}
                 </div>
               </button>
             </section>
+
+            {/* WHO Weekly Moderate + Vigorous Intensity Minutes Mini Bar */}
+            {dailyEnergy && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTrendSub('body');
+                  setTab('trends');
+                }}
+                className="cartoon-card w-full p-3.5 space-y-2 text-left cursor-pointer hover:border-[var(--success)] transition-colors"
+              >
+                <div className="flex items-center justify-between text-xs font-extrabold tabular-nums">
+                  <span>🏅 本週中高強度活動</span>
+                  <span className={whoPct >= 100 ? 'text-[var(--success)]' : 'text-[var(--primary)]'}>
+                    {dailyEnergy.weeklyIntensityMinutes} / {dailyEnergy.weeklyIntensityGoal} 分
+                    {whoPct >= 100 ? ' · 已達標 ✓' : ''}
+                  </span>
+                </div>
+                <div className="w-full h-2.5 rounded-full overflow-hidden border-2 border-[var(--ink)] bg-[var(--bg)]">
+                  <div
+                    className="h-full rounded-full transition-all"
+                    style={{
+                      width: `${whoPct}%`,
+                      background: whoPct >= 100 ? 'var(--success)' : 'var(--primary)',
+                    }}
+                  />
+                </div>
+              </button>
+            )}
 
             {/* Compact Tri-Sport Quick Strip -> Tap to open Sports Hub */}
             {bundle.sportBreakdown && (
@@ -1047,7 +1176,12 @@ export default function App() {
                   <span className="text-[var(--border)]">|</span>
                   <span>🏸 {bundle.sportBreakdown.badminton.sessions} 次</span>
                   <span className="text-[var(--border)]">|</span>
-                  <span>🏋️ {bundle.sportBreakdown.strength.weeklySets} 組/週</span>
+                  <span>
+                    🏋️{' '}
+                    {bundle.sportBreakdown.strength.weeklySets > 0
+                      ? `${bundle.sportBreakdown.strength.weeklySets} 組/週`
+                      : `${bundle.sportBreakdown.strength.sessions} 次`}
+                  </span>
                 </div>
                 <span className="text-xs font-black text-[var(--primary)] shrink-0">
                   運動詳情 →

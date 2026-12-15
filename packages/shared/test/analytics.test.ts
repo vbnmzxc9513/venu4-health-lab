@@ -13,6 +13,7 @@ import {
   computeSportBreakdown,
   computeSrpeLoadTrack,
   DEFAULT_PROFILE,
+  estimateAutoWorkoutSrpe,
   evaluateClinicalRedFlags,
   formatPaceMinSec,
   generateDemoDataset,
@@ -253,5 +254,50 @@ describe('@venu4/shared sports-science analytics engine (v3 invariants)', () => 
     expect(triPrompt).toContain('跑步（近 28 天）');
     expect(triPrompt).toContain('羽球（近 28 天）');
     expect(triPrompt).toContain('重訓（近 28 天）');
+  });
+
+  it('v0.9.0: auto-estimates Track A load from watch telemetry, ignores <3m accidental taps, and aggregates dailyEnergy', () => {
+    const { records, profile } = generateDemoDataset(10);
+    // Clear all manual workoutContexts to verify zero-friction watch auto-estimation
+    for (const r of records) {
+      r.workoutContexts = [];
+    }
+    const latest = records[records.length - 1]!;
+    latest.garmin.workouts.push({
+      id: 'accidental-1m',
+      date: latest.date,
+      name: '誤觸重訓',
+      type: 'strength',
+      isAerobicEndurance: false,
+      durationMinutes: 1,
+      avgHr: 95,
+    });
+    latest.garmin.workouts.push({
+      id: 'valid-strength-50m',
+      date: latest.date,
+      name: '肌力訓練',
+      type: 'strength',
+      isAerobicEndurance: false,
+      durationMinutes: 50,
+      avgHr: 122,
+      aerobicTe: 1.9,
+    });
+
+    expect(estimateAutoWorkoutSrpe(latest.garmin.workouts.find((w) => w.id === 'accidental-1m')!)).toBe(0);
+    expect(
+      estimateAutoWorkoutSrpe(latest.garmin.workouts.find((w) => w.id === 'valid-strength-50m')!)
+    ).toBe(6);
+
+    const srpeTrack = computeSrpeLoadTrack(records);
+    const latestSrpe = srpeTrack[srpeTrack.length - 1]!;
+    expect(latestSrpe.dailyAu).toBeGreaterThanOrEqual(300); // 6 * 50m = 300 AU auto-estimated
+
+    const breakdown = computeSportBreakdown(records, profile, 10);
+    expect(breakdown.pendingSrpeWorkouts.some((p) => p.activityId === 'accidental-1m')).toBe(false);
+    expect(breakdown.strength.srpeTotalAu).toBeGreaterThanOrEqual(300);
+    expect(breakdown.dailyEnergy).toBeDefined();
+    expect(breakdown.dailyEnergy!.avgTotalKcal7d).toBeGreaterThan(1500);
+    expect(breakdown.dailyEnergy!.weeklyIntensityGoal).toBe(150);
+    expect(breakdown.dailyEnergy!.weeklyIntensityMinutes).toBeGreaterThan(0);
   });
 });

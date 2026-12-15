@@ -185,6 +185,18 @@ export interface DailyGarminMetrics {
     /** True NEAT = max(0, total - workoutSteps) */
     neatSteps: number;
   };
+  /** Daily energy expenditure from Garmin User Summary (kcal) */
+  calories?: {
+    total: number | null;
+    active: number | null;
+    bmr: number | null;
+  };
+  /** WHO moderate & vigorous intensity minutes (totalWeighted = moderate + 2 * vigorous) */
+  intensityMinutes?: {
+    moderate: number;
+    vigorous: number;
+    totalWeighted: number;
+  };
   weightKg?: number | null;
   workouts: WorkoutSummary[];
 }

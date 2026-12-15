@@ -36,14 +36,68 @@ export interface AerobicZoneSummary {
 }
 
 /**
+ * Automatically estimates session RPE (1-10) from watch telemetry (Training Effect, avg HR, or sport type)
+ * so Track A whole-body internal load works zero-friction without forcing manual entry.
+ * Returns 0 for accidental micro-sessions (< 3 min).
+ */
+export function estimateAutoWorkoutSrpe(w: WorkoutSummary): number {
+  if (w.durationMinutes < 3) return 0;
+
+  const maxTe = Math.max(w.aerobicTe ?? 0, w.anaerobicTe ?? 0);
+  if (maxTe > 0) {
+    if (maxTe >= 4.0) return 9;
+    if (maxTe >= 3.2) return 8;
+    if (maxTe >= 2.5) return 7;
+    if (maxTe >= 1.8) return 6;
+    if (maxTe >= 1.0) return 5;
+    return 4;
+  }
+
+  if (w.avgHr && w.avgHr > 0) {
+    if (w.avgHr >= 165) return 8;
+    if (w.avgHr >= 150) return 7;
+    if (w.avgHr >= 135) return 6;
+    if (w.avgHr >= 115) return 5;
+    return 4;
+  }
+
+  switch (w.type) {
+    case 'hiit':
+      return 8;
+    case 'badminton':
+      return 7;
+    case 'running':
+    case 'cycling':
+    case 'swimming':
+    case 'strength':
+      return 6;
+    case 'walking':
+      return 3;
+    default:
+      return 5;
+  }
+}
+
+/**
  * Track A: Whole-body Internal Load (Foster sRPE x duration_min in AU).
  * Strictly isolated from hrTSS / TRIMP.
+ * Uses manual workoutContexts when present, and automatically falls back to watch-estimated sRPE
+ * for valid workouts (>= 3 min) that have not been manually rated.
  */
 export function computeSrpeLoadTrack(records: DailyVaultRecord[]): SrpeLoadDay[] {
   const sorted = [...records].sort((a, b) => a.date.localeCompare(b.date));
-  const dailyLoads: number[] = sorted.map((rec) =>
-    rec.workoutContexts.reduce((sum, wc) => sum + Math.max(0, wc.srpe) * Math.max(0, wc.durationMinutes), 0)
-  );
+  const dailyLoads: number[] = sorted.map((rec) => {
+    const manualAu = rec.workoutContexts.reduce(
+      (sum, wc) => sum + Math.max(0, wc.srpe) * Math.max(0, wc.durationMinutes),
+      0
+    );
+    const matchedIds = new Set(rec.workoutContexts.map((wc) => wc.activityId));
+    const autoAu = rec.garmin.workouts.reduce((sum, w) => {
+      if (matchedIds.has(w.id) || w.durationMinutes < 3) return sum;
+      return sum + estimateAutoWorkoutSrpe(w) * w.durationMinutes;
+    }, 0);
+    return manualAu + autoAu;
+  });
 
   const alpha7 = 2 / (7 + 1);
   const results: SrpeLoadDay[] = [];
@@ -290,6 +344,17 @@ export interface SportBreakdownSummary {
     srpeTotalAu: number;
     recentMuscleGroups72h: string[];
   };
+  /** Daily energy expenditure (kcal) & WHO weekly intensity minutes (target 150m/wk) */
+  dailyEnergy?: {
+    latestTotalKcal: number | null;
+    latestActiveKcal: number | null;
+    latestBmrKcal: number | null;
+    avgTotalKcal7d: number | null;
+    avgActiveKcal7d: number | null;
+    avgBmrKcal7d: number | null;
+    weeklyIntensityMinutes: number;
+    weeklyIntensityGoal: number;
+  };
   /** Workouts in the last 3 days missing an Activity-Bound sRPE entry */
   pendingSrpeWorkouts: PendingSrpeWorkout[];
   /** Warns when lower-body strength overlaps with running/badminton within 72h */
@@ -308,7 +373,7 @@ export function formatPaceMinSec(secPerKm: number | null): string {
  * Tri-Sport Specialty Breakdown (Running / Badminton / Strength Training).
  * Preserves Track A (sRPE-TL) vs Track B (aerobic hrTSS) separation while surfacing
  * modality-specific physiology: Running EF & pace, Badminton Z4-5 & anaerobic TE,
- * Strength working sets / RIR / 72h muscle-group overlap, and missing sRPE reminders.
+ * Strength working sets / RIR / 72h muscle-group overlap, and daily energy metrics.
  */
 export function computeSportBreakdown(
   records: DailyVaultRecord[],
@@ -317,6 +382,7 @@ export function computeSportBreakdown(
 ): SportBreakdownSummary {
   const sorted = [...records].sort((a, b) => a.date.localeCompare(b.date));
   const slice = sorted.slice(-windowDays);
+  const recent7 = sorted.slice(-7);
   const recent3 = sorted.slice(-3);
   const weeks = Math.max(1, slice.length / 7);
 
@@ -353,14 +419,17 @@ export function computeSportBreakdown(
     const matchedCtxIds = new Set<string>();
 
     for (const w of rec.garmin.workouts) {
+      if (w.durationMinutes < 3) continue;
       const ctx = ctxByActivity.get(w.id);
       if (ctx) matchedCtxIds.add(ctx.activityId);
-      const ctxAu = ctx ? ctx.srpe * ctx.durationMinutes : 0;
+      const effectiveAu = ctx
+        ? ctx.srpe * ctx.durationMinutes
+        : estimateAutoWorkoutSrpe(w) * w.durationMinutes;
 
       if (w.type === 'running') {
         runSessions += 1;
         runMinutes += w.durationMinutes;
-        runSrpeAu += ctxAu;
+        runSrpeAu += effectiveAu;
         if (w.avgHr) runHrs.push(w.avgHr);
         if (typeof w.aerobicTe === 'number') runAerobicTes.push(w.aerobicTe);
 
@@ -384,7 +453,7 @@ export function computeSportBreakdown(
       } else if (w.type === 'badminton') {
         badSessions += 1;
         badMinutes += w.durationMinutes;
-        badSrpeAu += ctxAu;
+        badSrpeAu += effectiveAu;
         if (w.avgHr) badHrs.push(w.avgHr);
         const peak = w.maxHr ?? w.avgHr;
         if (peak && (badPeakHr === null || peak > badPeakHr)) badPeakHr = peak;
@@ -395,7 +464,7 @@ export function computeSportBreakdown(
       } else if (w.type === 'strength') {
         strSessions += 1;
         strMinutes += w.durationMinutes;
-        strSrpeAu += ctxAu;
+        strSrpeAu += effectiveAu;
         if (ctx && typeof ctx.rir === 'number') strRirs.push(ctx.rir);
         const sets = ctx?.totalSets ?? w.totalSets ?? 0;
         if (sets > 0) strTotalSets += sets;
@@ -428,6 +497,7 @@ export function computeSportBreakdown(
   for (const rec of recent3) {
     const ctxIds = new Set(rec.workoutContexts.map((c) => c.activityId));
     for (const w of rec.garmin.workouts) {
+      if (w.durationMinutes < 3) continue;
       if (!ctxIds.has(w.id)) {
         pendingSrpeWorkouts.push({
           date: rec.date,
@@ -449,6 +519,39 @@ export function computeSportBreakdown(
       if (ctx.modality === 'racket') recentLowerBodyImpactSport = '羽球';
     }
   }
+
+  // Last 7 days: daily calories & WHO weekly intensity minutes (moderate + 2*vigorous)
+  const totals7d: number[] = [];
+  const actives7d: number[] = [];
+  const bmrs7d: number[] = [];
+  let weeklyIntensityMinutes = 0;
+
+  for (const rec of recent7) {
+    const cal = rec.garmin.calories;
+    if (cal) {
+      if (typeof cal.total === 'number' && cal.total > 0) totals7d.push(cal.total);
+      if (typeof cal.active === 'number' && cal.active >= 0) actives7d.push(cal.active);
+      if (typeof cal.bmr === 'number' && cal.bmr > 0) bmrs7d.push(cal.bmr);
+    }
+    const im = rec.garmin.intensityMinutes;
+    if (im && typeof im.totalWeighted === 'number' && im.totalWeighted > 0) {
+      weeklyIntensityMinutes += im.totalWeighted;
+    }
+  }
+
+  const latestCalRec = [...recent7]
+    .reverse()
+    .find((r) => r.garmin.calories && (r.garmin.calories.total ?? 0) > 0);
+  const dailyEnergy: NonNullable<SportBreakdownSummary['dailyEnergy']> = {
+    latestTotalKcal: latestCalRec?.garmin.calories?.total ?? null,
+    latestActiveKcal: latestCalRec?.garmin.calories?.active ?? null,
+    latestBmrKcal: latestCalRec?.garmin.calories?.bmr ?? null,
+    avgTotalKcal7d: totals7d.length > 0 ? Math.round(mean(totals7d)) : null,
+    avgActiveKcal7d: actives7d.length > 0 ? Math.round(mean(actives7d)) : null,
+    avgBmrKcal7d: bmrs7d.length > 0 ? Math.round(mean(bmrs7d)) : null,
+    weeklyIntensityMinutes: Math.round(weeklyIntensityMinutes),
+    weeklyIntensityGoal: 150,
+  };
 
   const recentMuscleGroups72h = [...muscleGroupSet];
   const hasLowerBodyStrength = recentMuscleGroups72h.some((mg) =>
@@ -511,6 +614,7 @@ export function computeSportBreakdown(
       srpeTotalAu: Math.round(strSrpeAu),
       recentMuscleGroups72h,
     },
+    dailyEnergy,
     pendingSrpeWorkouts,
     lowerBodyOverlapWarning,
   };

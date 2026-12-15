@@ -20,10 +20,10 @@ interface Props {
 }
 
 const SUB_TABS: Array<{ id: AnalyticsSubView; icon: string; label: string }> = [
-  { id: 'autonomic', icon: '❤️', label: '自律神經' },
+  { id: 'autonomic', icon: '❤️', label: '恢復力' },
   { id: 'sleep', icon: '🌙', label: '睡眠' },
-  { id: 'lag', icon: '🧠', label: '行為關聯' },
-  { id: 'body', icon: '⚖️', label: '體態' },
+  { id: 'lag', icon: '🧠', label: '壓力習慣' },
+  { id: 'body', icon: '🔥', label: '熱量體態' },
 ];
 
 export function AnalyticsView({
@@ -324,7 +324,84 @@ export function AnalyticsView({
     );
   };
 
-  // 4. Body EWMA + NEAT SVG
+  // 4. Daily Calories Stacked Bar SVG (14d: BMR + Active)
+  const renderCaloriesSvg = () => {
+    const last14 = bundle.records.slice(-14);
+    const w = 640;
+    const xStart = 46;
+    const xEnd = 620;
+    const slotW = (xEnd - xStart) / Math.max(1, last14.length);
+    const barW = Math.max(14, slotW - 10);
+    const maxKcal = Math.max(
+      ...last14.map((r) => r.garmin.calories?.total ?? 0),
+      2600
+    );
+    const niceMax = Math.ceil(maxKcal / 500) * 500;
+    const mapH = (kcal: number) => (Math.max(0, kcal) / (niceMax || 1)) * 122;
+
+    return (
+      <svg viewBox={`0 0 ${w} 178`} className="w-full h-auto" role="img" aria-label="近 14 天每日熱量消耗">
+        <line x1={xStart} y1="26" x2={xEnd} y2="26" stroke="var(--border)" strokeDasharray="4 4" />
+        <line x1={xStart} y1="87" x2={xEnd} y2="87" stroke="var(--border)" strokeDasharray="4 4" />
+        <text x="40" y="30" textAnchor="end" fontSize="10" fontWeight="700" fill="var(--muted)">
+          {niceMax}
+        </text>
+        <text x="40" y="91" textAnchor="end" fontSize="10" fontWeight="700" fill="var(--muted)">
+          {Math.round(niceMax / 2)}
+        </text>
+        <text x="40" y="150" textAnchor="end" fontSize="10" fontWeight="700" fill="var(--muted)">
+          0
+        </text>
+
+        {last14.map((r, i) => {
+          const cx = xStart + i * slotW + slotW / 2;
+          const total = r.garmin.calories?.total ?? null;
+          if (!total || total <= 0) {
+            return (
+              <text key={r.date} x={cx} y="142" textAnchor="middle" fontSize="11" fill="var(--muted)">
+                ·
+              </text>
+            );
+          }
+          const active = Math.max(0, r.garmin.calories?.active ?? 0);
+          const bmr = Math.max(0, r.garmin.calories?.bmr ?? Math.max(0, total - active));
+          const hBmr = mapH(bmr);
+          const hActive = mapH(active);
+          let y = 148;
+          return (
+            <g key={r.date}>
+              <rect
+                x={cx - barW / 2}
+                y={(y -= hBmr)}
+                width={barW}
+                height={hBmr}
+                fill="var(--chart-1)"
+                opacity="0.45"
+                rx="3"
+              />
+              {hActive > 0 && (
+                <rect
+                  x={cx - barW / 2}
+                  y={(y -= hActive)}
+                  width={barW}
+                  height={hActive}
+                  fill="var(--fox)"
+                  rx="3"
+                />
+              )}
+              {i % 2 === 0 && (
+                <text x={cx} y="168" textAnchor="middle" fontSize="10" fontWeight="700" fill="var(--muted)">
+                  {r.date.slice(5)}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    );
+  };
+
+  // 5. Body EWMA + NEAT SVG
   const renderBodyNeatSvg = () => {
     const w = 640;
     const xStart = 44;
@@ -349,7 +426,7 @@ export function AnalyticsView({
     });
 
     return (
-      <svg viewBox={`0 0 ${w} 195`} className="w-full h-auto" role="img" aria-label="體重與 NEAT 趨勢">
+      <svg viewBox={`0 0 ${w} 195`} className="w-full h-auto" role="img" aria-label="體重與日常步數趨勢">
         <text x="38" y="30" textAnchor="end" fontSize="11" fontWeight="700" fill="var(--muted)">
           {wMax.toFixed(0)}
         </text>
@@ -376,11 +453,16 @@ export function AnalyticsView({
           );
         })}
         <text x={xStart} y="191" fontSize="11" fontWeight="700" fill="var(--muted)">
-          藍線：體重 EWMA (kg) · 柱狀：真實 NEAT 步數
+          藍線：體重趨勢 (kg) · 柱狀：日常步數 (扣除運動)
         </text>
       </svg>
     );
   };
+
+  const dailyEnergy = bundle.sportBreakdown?.dailyEnergy;
+  const whoPct = dailyEnergy
+    ? Math.min(100, Math.round((dailyEnergy.weeklyIntensityMinutes / dailyEnergy.weeklyIntensityGoal) * 100))
+    : 0;
 
   return (
     <div className="space-y-4">
@@ -418,19 +500,23 @@ export function AnalyticsView({
         </div>
       </div>
 
-      {/* 1. Autonomic (Quadrant + 3-Track) */}
+      {/* 1. Autonomic / Recovery (Plain-Chinese explainer + Quadrant + 3-Track) */}
       {subView === 'autonomic' && (
         <div className="space-y-4">
+          <div className="cartoon-card px-4 py-3 bg-[var(--secondary)]/60 border-[var(--primary)] text-xs font-bold leading-relaxed">
+            <span className="font-black text-[var(--secondary-fg)]">💡 什麼是 HRV（恢復力）？</span>{' '}
+            它代表身體的修復與抗壓餘裕，沒有絕對標準，只跟「自己平常的藍帶範圍」比——越高代表恢復越好！
+          </div>
           <QuadrantChart series={bundle.hrvSeries} onOpenInfo={onShowInfo} />
           <div className="cartoon-card p-4 space-y-2">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-black">自律神經三軌走勢（近 {hrvSlice.length} 天）</h3>
+              <h3 className="text-sm font-black">恢復力與靜息心率走勢（近 {hrvSlice.length} 天）</h3>
               <button
                 type="button"
                 onClick={() =>
                   onShowInfo(
-                    '自律神經三軌解讀',
-                    '藍帶為個人 60 天 SWC 正常區間；紅底直條代表交感負荷日；CV% > 8% 代表近期恢復波動偏大。'
+                    '恢復力三軌解讀',
+                    '藍帶為個人 60 天正常區間 (SWC)；紅底直條代表壓力偏高日；最下方波動度 (CV%) > 8% 代表近期恢復起伏較大。'
                   )
                 }
                 className="btn-3d btn-3d-ghost w-7 h-7 rounded-full text-xs"
@@ -443,19 +529,25 @@ export function AnalyticsView({
         </div>
       )}
 
-      {/* 2. Sleep */}
+      {/* 2. Sleep (Score + Duration + Respiration + Stages) */}
       {subView === 'sleep' && (
         <div className="cartoon-card p-4 space-y-4">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-black">睡眠節律與睡眠債</h3>
+            <h3 className="text-sm font-black">睡眠品質與睡眠債</h3>
             <span className="px-2.5 py-1 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] text-xs font-extrabold tabular-nums">
               14d 債 {(bundle.sleep.tier1.asymmetricSleepDebtMinutes / 60).toFixed(1)}h
             </span>
           </div>
           {renderSleepSvg()}
-          <div className="grid grid-cols-3 gap-2 text-center">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
             <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-              <div className="text-[11px] font-bold text-[var(--muted)]">14d 均睡</div>
+              <div className="text-[11px] font-bold text-[var(--muted)]">昨夜睡眠評分</div>
+              <div className="text-base font-black tabular-nums mt-0.5">
+                {latestRec.garmin.sleep.score !== null ? `${latestRec.garmin.sleep.score} 分` : '—'}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+              <div className="text-[11px] font-bold text-[var(--muted)]">14 天均睡</div>
               <div className="text-base font-black tabular-nums mt-0.5">
                 {bundle.sleep.tier1.avgTstMinutes14d
                   ? `${(bundle.sleep.tier1.avgTstMinutes14d / 60).toFixed(1)}h`
@@ -463,17 +555,22 @@ export function AnalyticsView({
               </div>
             </div>
             <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-              <div className="text-[11px] font-bold text-[var(--muted)]">入睡波動</div>
+              <div className="text-[11px] font-bold text-[var(--muted)]">夜間呼吸率</div>
               <div className="text-base font-black tabular-nums mt-0.5">
-                ±{bundle.sleep.tier1.midSleepSdMinutes14d ?? '—'}m
+                {typeof latestRec.garmin.respirationNightBrpm === 'number'
+                  ? `${latestRec.garmin.respirationNightBrpm.toFixed(1)} 次/分`
+                  : '—'}
               </div>
             </div>
             <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-              <div className="text-[11px] font-bold text-[var(--muted)]">深睡/REM</div>
+              <div className="text-[11px] font-bold text-[var(--muted)]">深睡 / REM</div>
               <div className="text-base font-black tabular-nums mt-0.5">
                 {bundle.sleep.tier2Reference.avgDeepPct14d ?? '—'}/{bundle.sleep.tier2Reference.avgRemPct14d ?? '—'}%
               </div>
             </div>
+          </div>
+          <div className="text-[11px] font-bold text-[var(--muted)] text-center tabular-nums">
+            入睡作息波動：±{bundle.sleep.tier1.midSleepSdMinutes14d ?? '—'} 分鐘（越低代表作息越規律）
           </div>
         </div>
       )}
@@ -488,13 +585,13 @@ export function AnalyticsView({
 
           <div className="cartoon-card p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-black">昨夜行為 → 隔日 HRV 影響</h3>
+              <h3 className="text-sm font-black">昨夜習慣 → 隔日恢復力影響</h3>
               <button
                 type="button"
                 onClick={() =>
                   onShowInfo(
-                    'T+1 行為觀察門檻',
-                    '計算相對 28 天基線殘差：N < 5 鎖定不顯示數值；5–14 為低信度參考；N ≥ 15 才屬穩定個人觀察關聯。'
+                    '習慣關聯門檻',
+                    '計算相對 28 天基線殘差：累積少於 5 次暫不顯示數字；5–14 次為參考；達 15 次以上才屬穩定個人規律。'
                   )
                 }
                 className="btn-3d btn-3d-ghost w-7 h-7 rounded-full text-xs"
@@ -515,7 +612,7 @@ export function AnalyticsView({
                       <div className="flex items-center gap-2">
                         <span className="font-black">#{item.tag}</span>
                         <span className="px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[11px] font-extrabold tabular-nums">
-                          n={item.sampleSize}
+                          {item.sampleSize} 次
                         </span>
                       </div>
                       {item.medianHrvDeltaPct !== null && (
@@ -525,7 +622,7 @@ export function AnalyticsView({
                           }`}
                         >
                           {pct > 0 ? '+' : ''}
-                          {pct}% HRV
+                          {pct}% 恢復力
                         </span>
                       )}
                     </div>
@@ -545,7 +642,7 @@ export function AnalyticsView({
                     )}
                     {item.coOccurrenceWarnings.length > 0 && (
                       <div className="text-[11px] font-bold text-[var(--warning)]">
-                        ⚠ 常與 #{item.coOccurrenceWarnings[0]!.otherTag} 共現
+                        ⚠ 常與 #{item.coOccurrenceWarnings[0]!.otherTag} 同時發生
                       </div>
                     )}
                   </div>
@@ -556,12 +653,72 @@ export function AnalyticsView({
         </div>
       )}
 
-      {/* 4. Body & NEAT */}
+      {/* 4. Calories, WHO Intensity Minutes, Body Weight & NEAT */}
       {subView === 'body' && (
         <div className="space-y-4">
+          {/* Daily Calories & WHO Intensity Minutes Card */}
+          <div className="cartoon-card p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-black">🔥 每日熱量消耗（近 14 天）</h3>
+              <span className="px-2.5 py-1 rounded-full bg-[var(--warning-soft)] text-[var(--warning-lip)] text-xs font-extrabold tabular-nums">
+                7d 均 {dailyEnergy?.avgTotalKcal7d?.toLocaleString() ?? '—'} kcal
+              </span>
+            </div>
+            {renderCaloriesSvg()}
+            <div className="flex items-center justify-center gap-4 text-[11px] font-bold text-[var(--muted)]">
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-sm bg-[var(--fox)] inline-block" /> 活動消耗
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-sm bg-[var(--chart-1)] opacity-50 inline-block" /> 基礎代謝 (BMR)
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="text-[11px] font-bold text-[var(--muted)]">7 日均總消耗</div>
+                <div className="text-sm font-black tabular-nums mt-0.5">
+                  {dailyEnergy?.avgTotalKcal7d?.toLocaleString() ?? '—'} <span className="text-[10px]">kcal</span>
+                </div>
+              </div>
+              <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="text-[11px] font-bold text-[var(--muted)]">7 日均活動</div>
+                <div className="text-sm font-black tabular-nums mt-0.5 text-[var(--fox)]">
+                  +{dailyEnergy?.avgActiveKcal7d?.toLocaleString() ?? '—'} <span className="text-[10px]">kcal</span>
+                </div>
+              </div>
+              <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="text-[11px] font-bold text-[var(--muted)]">基礎代謝</div>
+                <div className="text-sm font-black tabular-nums mt-0.5">
+                  {dailyEnergy?.avgBmrKcal7d?.toLocaleString() ?? '—'} <span className="text-[10px]">kcal</span>
+                </div>
+              </div>
+            </div>
+
+            {dailyEnergy && (
+              <div className="pt-1 space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-extrabold tabular-nums">
+                  <span>🏅 WHO 每週中高強度活動</span>
+                  <span className={whoPct >= 100 ? 'text-[var(--success)]' : 'text-[var(--primary)]'}>
+                    {dailyEnergy.weeklyIntensityMinutes} / {dailyEnergy.weeklyIntensityGoal} 分
+                    {whoPct >= 100 ? ' · 已達標 ✓' : ''}
+                  </span>
+                </div>
+                <div className="w-full h-3 rounded-full overflow-hidden border-2 border-[var(--ink)] bg-[var(--bg)]">
+                  <div
+                    className="h-full rounded-full transition-all"
+                    style={{
+                      width: `${whoPct}%`,
+                      background: whoPct >= 100 ? 'var(--success)' : 'var(--primary)',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="cartoon-card p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-black">體重 EWMA 與真實 NEAT</h3>
+              <h3 className="text-sm font-black">體重趨勢與日常步數 (NEAT)</h3>
               <span className="px-2.5 py-1 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] text-xs font-extrabold tabular-nums">
                 {bundle.body.weeklyChangePct !== null ? `${bundle.body.weeklyChangePct}%/週` : '—'}
               </span>
@@ -575,7 +732,7 @@ export function AnalyticsView({
                 </div>
               </div>
               <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                <div className="text-[11px] font-bold text-[var(--muted)]">14d NEAT</div>
+                <div className="text-[11px] font-bold text-[var(--muted)]">日常步數</div>
                 <div className="text-sm font-black tabular-nums mt-0.5">
                   {bundle.body.avgNeatSteps14d?.toLocaleString() ?? '—'} 步
                 </div>

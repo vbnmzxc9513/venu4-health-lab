@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { formatPaceMinSec, type WorkoutSummary } from '@venu4/shared';
+import { estimateAutoWorkoutSrpe, formatPaceMinSec, type WorkoutSummary } from '@venu4/shared';
 import type { DashboardBundle } from '../api';
 
 interface Props {
@@ -17,14 +17,16 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
   const latestSrpe = srpeSlice[srpeSlice.length - 1];
   const latestPmc = pmcSlice[pmcSlice.length - 1];
 
-  // Collect last 7 days of workouts (newest first)
+  // Collect last 7 days of valid workouts (>= 3 min, newest first)
   const recent7Workouts = [...bundle.records.slice(-7)]
     .reverse()
     .flatMap((r) =>
-      r.garmin.workouts.map((w) => ({
-        workout: w,
-        ctx: r.workoutContexts.find((c) => c.activityId === w.id),
-      }))
+      r.garmin.workouts
+        .filter((w) => w.durationMinutes >= 3)
+        .map((w) => ({
+          workout: w,
+          ctx: r.workoutContexts.find((c) => c.activityId === w.id),
+        }))
     );
 
   const renderAcwrSvg = () => {
@@ -321,11 +323,11 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
         </section>
       )}
 
-      {/* Recent 7-day Workout Log with 1-tap sRPE / Strength logging */}
+      {/* Recent 7-day Workout Log with watch auto-AU & optional 1-tap adjustment */}
       <section className="space-y-2.5">
         <div className="flex items-center justify-between px-1">
           <h2 className="text-base font-black">近 7 天運動紀錄</h2>
-          <span className="text-xs font-bold text-[var(--muted)]">點一下補填體感／組數</span>
+          <span className="text-xs font-bold text-[var(--muted)]">手錶已自動算負荷 · 點一下可微調</span>
         </div>
 
         <div className="space-y-2.5">
@@ -339,11 +341,12 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
                     : w.type === 'strength'
                       ? '🏋️'
                       : '⚡';
-              const isLogged = Boolean(ctx) || loggedWorkoutIds.has(w.id);
-              const detailParts: string[] = [`${w.durationMinutes}m`];
+              const isManual = Boolean(ctx) || loggedWorkoutIds.has(w.id);
+              const autoAu = estimateAutoWorkoutSrpe(w) * w.durationMinutes;
+              const detailParts: string[] = [`${w.durationMinutes}分`];
               if (w.distanceMeters) detailParts.push(`${(w.distanceMeters / 1000).toFixed(1)}km`);
               if (w.avgPaceSecPerKm) detailParts.push(formatPaceMinSec(w.avgPaceSecPerKm));
-              if (w.avgHr) detailParts.push(`${w.avgHr} bpm`);
+              if (w.avgHr) detailParts.push(`心率 ${w.avgHr}`);
               if (ctx?.muscleGroups?.length) detailParts.push(ctx.muscleGroups.join('/'));
               if (ctx?.totalSets ?? w.totalSets) detailParts.push(`${ctx?.totalSets ?? w.totalSets}組`);
 
@@ -373,27 +376,27 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
                     type="button"
                     onClick={() => onOpenWorkoutLogger(w)}
                     className={`btn-3d px-3 py-1.5 text-xs shrink-0 tabular-nums ${
-                      isLogged ? 'btn-3d-soft' : 'btn-3d-orange'
+                      isManual ? 'btn-3d-soft' : 'btn-3d-ghost'
                     }`}
                   >
-                    {ctx ? `✓ ${ctx.srpe * ctx.durationMinutes} AU` : '補填 sRPE'}
+                    {ctx ? `✓ ${ctx.srpe * ctx.durationMinutes} AU` : `🤖 預估 ${autoAu} AU`}
                   </button>
                 </div>
               );
             })
           ) : (
             <div className="cartoon-card p-6 text-center text-sm font-bold text-[var(--muted)]">
-              近 7 天尚未同步到運動紀錄
+              近 7 天尚未同步到有效運動紀錄
             </div>
           )}
         </div>
       </section>
 
-      {/* Dual-Track Load Card (Track A sRPE vs Track B Aerobic PMC) */}
+      {/* Dual-Track Load Card (Track A Whole-body vs Track B Aerobic) */}
       {latestSrpe && latestPmc && (
         <section className="cartoon-card p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-base font-black">雙軌負荷走勢</h2>
+            <h2 className="text-base font-black">訓練負荷走勢</h2>
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
@@ -402,7 +405,7 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
                   track === 'srpe' ? 'btn-3d-primary' : 'btn-3d-ghost text-[var(--muted)]'
                 }`}
               >
-                全身 sRPE
+                全身負荷
               </button>
               <button
                 type="button"
@@ -411,7 +414,7 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
                   track === 'aerobic' ? 'btn-3d-primary' : 'btn-3d-ghost text-[var(--muted)]'
                 }`}
               >
-                有氧 PMC
+                跑步耐力
               </button>
             </div>
           </div>
@@ -420,17 +423,17 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
             <div className="space-y-3">
               <div className="grid grid-cols-3 gap-2 text-center">
                 <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                  <div className="text-[11px] font-bold text-[var(--muted)]">ACWR</div>
+                  <div className="text-[11px] font-bold text-[var(--muted)]">負荷比 (ACWR)</div>
                   <div className="text-lg font-black tabular-nums">
-                    {latestSrpe.uncoupledAcwr !== null ? latestSrpe.uncoupledAcwr.toFixed(2) : '校準中'}
+                    {latestSrpe.uncoupledAcwr !== null ? latestSrpe.uncoupledAcwr.toFixed(2) : '累積中'}
                   </div>
                 </div>
                 <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                  <div className="text-[11px] font-bold text-[var(--muted)]">本週 AU</div>
-                  <div className="text-lg font-black tabular-nums">{latestSrpe.weeklyTotalAu}</div>
+                  <div className="text-[11px] font-bold text-[var(--muted)]">本週總負荷</div>
+                  <div className="text-lg font-black tabular-nums">{latestSrpe.weeklyTotalAu} AU</div>
                 </div>
                 <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                  <div className="text-[11px] font-bold text-[var(--muted)]">單調度</div>
+                  <div className="text-[11px] font-bold text-[var(--muted)]">訓練變化度</div>
                   <div className="text-lg font-black tabular-nums">
                     {latestSrpe.monotony !== null ? latestSrpe.monotony.toFixed(2) : '—'}
                   </div>
@@ -442,24 +445,24 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
             <div className="space-y-3">
               <div className="grid grid-cols-3 gap-2 text-center">
                 <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                  <div className="text-[11px] font-bold text-[var(--muted)]">CTL 體能</div>
+                  <div className="text-[11px] font-bold text-[var(--muted)]">長期體能 (CTL)</div>
                   <div className="text-lg font-black tabular-nums">{latestPmc.ctl42d}</div>
                 </div>
                 <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                  <div className="text-[11px] font-bold text-[var(--muted)]">ATL 疲勞</div>
+                  <div className="text-[11px] font-bold text-[var(--muted)]">短期疲勞 (ATL)</div>
                   <div className="text-lg font-black tabular-nums">{latestPmc.atl7d}</div>
                 </div>
                 <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                  <div className="text-[11px] font-bold text-[var(--muted)]">TSB 狀態</div>
+                  <div className="text-[11px] font-bold text-[var(--muted)]">新鮮度 (TSB)</div>
                   <div className="text-lg font-black tabular-nums">{latestPmc.tsb}</div>
                 </div>
               </div>
               {renderPmcSvg()}
               <div className="space-y-1.5">
                 <div className="flex justify-between text-xs font-extrabold tabular-nums">
-                  <span>有氧強度分佈 ({bundle.zones.weeklyAvgHours}h/週)</span>
+                  <span>跑步心率區間 ({bundle.zones.weeklyAvgHours}h/週)</span>
                   <span className="text-[var(--muted)]">
-                    Z1-2 {bundle.zones.zone12Pct}% · Z3 {bundle.zones.zone3Pct}% · Z4-5{' '}
+                    輕鬆 {bundle.zones.zone12Pct}% · 中等 {bundle.zones.zone3Pct}% · 高強{' '}
                     {bundle.zones.zone45Pct}%
                   </span>
                 </div>

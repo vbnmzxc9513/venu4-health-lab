@@ -35,6 +35,9 @@ export interface GarminDiagnoseReport {
     stressNightAvg: number | null;
     skinTempDeviationC: number | null;
     totalSteps: number;
+    totalKilocalories?: number | null;
+    activeKilocalories?: number | null;
+    intensityMinutesWeighted?: number;
     weightKg: number | null;
     workoutsCount: number;
   };
@@ -414,6 +417,9 @@ export class GarminPersonalApiClient {
             stressNightAvg: day.stress.nightAvg,
             skinTempDeviationC: day.skinTempDeviationC ?? null,
             totalSteps: day.steps.total,
+            totalKilocalories: day.calories?.total ?? null,
+            activeKilocalories: day.calories?.active ?? null,
+            intensityMinutesWeighted: day.intensityMinutes?.totalWeighted ?? 0,
             weightKg: day.weightKg ?? null,
             workoutsCount: day.workouts.length,
           };
@@ -682,7 +688,22 @@ export class GarminPersonalApiClient {
               asNullableNumber(dto.avgSkinTempDeviationC) ??
               asNullableNumber(dto.skinTempDeviationC) ??
               asNullableNumber(sleepResp?.avgSkinTempDeviationC) ??
+              asNullableNumber(
+                (sleepResp?.skinTempData as { avgDeviationC?: number } | undefined)?.avgDeviationC
+              ) ??
               null;
+
+            const totalKcal = asNullableNumber(summaryResp?.totalKilocalories);
+            const activeKcal = asNullableNumber(summaryResp?.activeKilocalories);
+            const bmrKcal = asNullableNumber(summaryResp?.bmrKilocalories);
+            const moderateIm = Math.max(
+              0,
+              Math.round(asNullableNumber(summaryResp?.moderateIntensityMinutes) ?? 0)
+            );
+            const vigorousIm = Math.max(
+              0,
+              Math.round(asNullableNumber(summaryResp?.vigorousIntensityMinutes) ?? 0)
+            );
 
             const metric: DailyGarminMetrics = {
               date: d,
@@ -735,6 +756,16 @@ export class GarminPersonalApiClient {
                 total: totalSteps,
                 workoutSteps,
                 neatSteps: Math.max(0, totalSteps - workoutSteps),
+              },
+              calories: {
+                total: totalKcal !== null ? Math.round(totalKcal) : null,
+                active: activeKcal !== null ? Math.round(activeKcal) : null,
+                bmr: bmrKcal !== null ? Math.round(bmrKcal) : null,
+              },
+              intensityMinutes: {
+                moderate: moderateIm,
+                vigorous: vigorousIm,
+                totalWeighted: moderateIm + vigorousIm * 2,
               },
               weightKg,
               workouts: dayWorkouts,

@@ -94,6 +94,16 @@ export function createEmptyDailyMetrics(date: string, syncedAt = ''): DailyGarmi
       workoutSteps: 0,
       neatSteps: 0,
     },
+    calories: {
+      total: null,
+      active: null,
+      bmr: null,
+    },
+    intensityMinutes: {
+      moderate: 0,
+      vigorous: 0,
+      totalWeighted: 0,
+    },
     weightKg: null,
     workouts: [],
   };
@@ -156,6 +166,15 @@ export function mergeGarminMetrics(
   const sleepTotal = preferNonNull(incoming.sleep.totalMinutes, existing.sleep.totalMinutes);
   const validNight = (sleepTotal !== null && sleepTotal >= 180) || hrvNightMs !== null;
 
+  const modMin = Math.max(
+    incoming.intensityMinutes?.moderate ?? 0,
+    existing.intensityMinutes?.moderate ?? 0
+  );
+  const vigMin = Math.max(
+    incoming.intensityMinutes?.vigorous ?? 0,
+    existing.intensityMinutes?.vigorous ?? 0
+  );
+
   return {
     date: incoming.date,
     syncedAt: incoming.syncedAt || existing.syncedAt,
@@ -205,6 +224,16 @@ export function mergeGarminMetrics(
     skinTempDeviationC: preferNonNull(incoming.skinTempDeviationC, existing.skinTempDeviationC),
     spo2NightAvg: preferNonNull(incoming.spo2NightAvg, existing.spo2NightAvg),
     steps: recomputeSteps(existing.steps, incoming.steps, workouts),
+    calories: {
+      total: preferNonNull(incoming.calories?.total, existing.calories?.total),
+      active: preferNonNull(incoming.calories?.active, existing.calories?.active),
+      bmr: preferNonNull(incoming.calories?.bmr, existing.calories?.bmr),
+    },
+    intensityMinutes: {
+      moderate: modMin,
+      vigorous: vigMin,
+      totalWeighted: modMin + vigMin * 2,
+    },
     weightKg: preferNonNull(incoming.weightKg, existing.weightKg),
     workouts,
   };
