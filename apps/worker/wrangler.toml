@@ -22,11 +22,10 @@ class_name = "VaultCoordinator"
 tag = "v1"
 new_sqlite_classes = ["VaultCoordinator"]
 
-# Required for production OAuth 2.0 DCR + token caching:
-# Run `npx wrangler kv namespace create VAULT_KV` and replace the id below before `wrangler deploy`.
-# [[kv_namespaces]]
-# binding = "VAULT_KV"
-# id = "<your-kv-namespace-id>"
+# Production OAuth 2.0 DCR + Garmin token caching
+[[kv_namespaces]]
+binding = "VAULT_KV"
+id = "48f88fdf3357472e9b0b68d3e52c55b7"
 
 # Configure secrets via `wrangler secret put`:
 # - GARMIN_PERSONAL_API_KEY
