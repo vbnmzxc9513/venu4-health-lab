@@ -96,6 +96,8 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
               respirationNightBrpm: g.respirationNightBrpm ?? null,
               spo2NightAvg: g.spo2NightAvg ?? null,
               weightKg: g.weightKg ?? null,
+              bodyFatPct: g.bodyFatPct ?? latestRec?.bodyPulse?.bodyFatPct ?? null,
+              bodyComposition: g.bodyComposition ?? null,
               workouts: g.workouts,
             }
           : null,

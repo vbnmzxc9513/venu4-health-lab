@@ -110,6 +110,7 @@ export interface GarminDiagnoseReport {
     skinTempDeviationC: number | null;
     totalSteps: number;
     weightKg: number | null;
+    bodyFatPct?: number | null;
     workoutsCount: number;
   };
 }

@@ -249,6 +249,33 @@ export function mergeGarminMetrics(
       totalWeighted: modMin + vigMin * 2,
     },
     weightKg: preferNonNull(incoming.weightKg, existing.weightKg),
+    bodyFatPct: preferNonNull(incoming.bodyFatPct, existing.bodyFatPct),
+    bodyComposition:
+      incoming.bodyComposition || existing.bodyComposition
+        ? {
+            bmi: preferNonNull(incoming.bodyComposition?.bmi, existing.bodyComposition?.bmi),
+            muscleMassKg: preferNonNull(
+              incoming.bodyComposition?.muscleMassKg,
+              existing.bodyComposition?.muscleMassKg
+            ),
+            bodyWaterPct: preferNonNull(
+              incoming.bodyComposition?.bodyWaterPct,
+              existing.bodyComposition?.bodyWaterPct
+            ),
+            boneMassKg: preferNonNull(
+              incoming.bodyComposition?.boneMassKg,
+              existing.bodyComposition?.boneMassKg
+            ),
+            visceralFat: preferNonNull(
+              incoming.bodyComposition?.visceralFat,
+              existing.bodyComposition?.visceralFat
+            ),
+            metabolicAge: preferNonNull(
+              incoming.bodyComposition?.metabolicAge,
+              existing.bodyComposition?.metabolicAge
+            ),
+          }
+        : undefined,
     workouts,
   };
 }
@@ -297,9 +324,13 @@ export function mergeHealthConnectPayload(
     g.weightKg = Math.round(hc.weightKg * 10) / 10;
   }
   if (hc.bodyFatPct != null && hc.bodyFatPct > 2 && hc.bodyFatPct < 70) {
+    const roundedBf = Math.round(hc.bodyFatPct * 10) / 10;
+    if (g.bodyFatPct == null) {
+      g.bodyFatPct = roundedBf;
+    }
     rec.bodyPulse = {
       ...(rec.bodyPulse ?? { date: hc.date, writtenBy: 'health_connect', updatedAt: nowIso }),
-      bodyFatPct: Math.round(hc.bodyFatPct * 10) / 10,
+      bodyFatPct: roundedBf,
       writtenBy: rec.bodyPulse?.writtenBy ?? 'health_connect',
       updatedAt: nowIso,
     };

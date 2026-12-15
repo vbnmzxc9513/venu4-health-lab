@@ -3,6 +3,13 @@ import { mean } from './hrv.js';
 
 export interface BodyAnalyticsSummary {
   latestWeightKg: number | null;
+  latestWeightDate: string | null;
+  latestBodyFatPct: number | null;
+  latestBodyFatDate: string | null;
+  latestBmi: number | null;
+  latestMuscleMassKg: number | null;
+  latestBodyWaterPct: number | null;
+  latestVisceralFat: number | null;
   ewma7dKg: number | null;
   ewma14dKg: number | null;
   weeklyChangePct: number | null;
@@ -27,6 +34,13 @@ export function computeBodyAnalytics(
   let ewma7: number | null = null;
   let ewma14: number | null = null;
   let latestWeight: number | null = null;
+  let latestWeightDate: string | null = null;
+  let latestBodyFat: number | null = null;
+  let latestBodyFatDate: string | null = null;
+  let latestBmi: number | null = null;
+  let latestMuscleMassKg: number | null = null;
+  let latestBodyWaterPct: number | null = null;
+  let latestVisceralFat: number | null = null;
   let latestWaist: number | null = null;
   let creatineActive = false;
 
@@ -36,10 +50,29 @@ export function computeBodyAnalytics(
     const w = rec.garmin.weightKg ?? null;
     if (w !== null && w > 20) {
       latestWeight = w;
+      latestWeightDate = rec.date;
       ewma7 = ewma7 === null ? w : w * alpha7 + ewma7 * (1 - alpha7);
       ewma14 = ewma14 === null ? w : w * alpha14 + ewma14 * (1 - alpha14);
     }
     ewma7Series.push(ewma7);
+
+    const bf = rec.bodyPulse?.bodyFatPct ?? rec.garmin.bodyFatPct ?? null;
+    if (bf !== null && bf > 2 && bf < 70) {
+      latestBodyFat = Math.round(bf * 10) / 10;
+      latestBodyFatDate = rec.date;
+    }
+    const bc = rec.garmin.bodyComposition;
+    if (bc?.bmi != null && bc.bmi > 5) latestBmi = Math.round(bc.bmi * 10) / 10;
+    if (bc?.muscleMassKg != null && bc.muscleMassKg > 5) {
+      latestMuscleMassKg = Math.round(bc.muscleMassKg * 10) / 10;
+    }
+    if (bc?.bodyWaterPct != null && bc.bodyWaterPct > 10) {
+      latestBodyWaterPct = Math.round(bc.bodyWaterPct * 10) / 10;
+    }
+    if (bc?.visceralFat != null && bc.visceralFat > 0) {
+      latestVisceralFat = Math.round(bc.visceralFat * 10) / 10;
+    }
+
     if (rec.bodyPulse?.waistCm !== undefined) latestWaist = rec.bodyPulse.waistCm;
     if (rec.bodyPulse?.creatineActive !== undefined) creatineActive = rec.bodyPulse.creatineActive;
   }
@@ -87,6 +120,13 @@ export function computeBodyAnalytics(
 
   return {
     latestWeightKg: latestWeight !== null ? Math.round(latestWeight * 10) / 10 : null,
+    latestWeightDate,
+    latestBodyFatPct: latestBodyFat,
+    latestBodyFatDate,
+    latestBmi,
+    latestMuscleMassKg,
+    latestBodyWaterPct,
+    latestVisceralFat,
     ewma7dKg: ewma7 !== null ? Math.round(ewma7 * 10) / 10 : null,
     ewma14dKg: ewma14 !== null ? Math.round(ewma14 * 10) / 10 : null,
     weeklyChangePct: weeklyChangePct !== null ? Math.round(weeklyChangePct * 100) / 100 : null,

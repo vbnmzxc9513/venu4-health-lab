@@ -1,4 +1,4 @@
-import type { DailyGarminMetrics, WorkoutSummary } from '@venu4/shared';
+import { createEmptyDailyMetrics, type DailyGarminMetrics, type WorkoutSummary } from '@venu4/shared';
 import type { VaultKvStore } from './kv.js';
 
 interface CachedBearer {
@@ -23,7 +23,7 @@ export interface GarminDiagnoseReport {
   tokenSource: 'memory_cache' | 'kv_cache' | 'fresh_exchange' | 'failed';
   tokenError?: string;
   endpoints: GarminEndpointDiagnostic[];
-  /** Sanitized parsed field preview for quick real-device Venu 4 calibration (zero secrets) */
+  /** Sanitized parsed field preview for quick real-device Garmin calibration (zero secrets) */
   parsedPreview?: {
     hrvNightMs: number | null;
     restingHr: number | null;
@@ -39,6 +39,7 @@ export interface GarminDiagnoseReport {
     activeKilocalories?: number | null;
     intensityMinutesWeighted?: number;
     weightKg: number | null;
+    bodyFatPct?: number | null;
     workoutsCount: number;
   };
 }
@@ -323,7 +324,7 @@ export class GarminPersonalApiClient {
       { name: 'Daily Stress', path: `/wellness-service/wellness/dailyStress/${checkedDate}` },
       {
         name: 'Weight Range',
-        path: `/weight-service/weight/dateRange?startDate=${checkedDate}&endDate=${checkedDate}`,
+        path: `/weight-service/weight/range/${checkedDate}/${checkedDate}?includeAll=true`,
       },
       {
         name: 'Activities List',
@@ -421,6 +422,7 @@ export class GarminPersonalApiClient {
             activeKilocalories: day.calories?.active ?? null,
             intensityMinutesWeighted: day.intensityMinutes?.totalWeighted ?? 0,
             weightKg: day.weightKg ?? null,
+            bodyFatPct: day.bodyFatPct ?? null,
             workoutsCount: day.workouts.length,
           };
         }
@@ -570,17 +572,129 @@ export class GarminPersonalApiClient {
     );
     const out: DailyGarminMetrics[] = [];
 
+    interface RawGarminWeightMetric {
+      calendarDate?: string | null;
+      weight?: number | null;
+      bmi?: number | null;
+      bodyFat?: number | null;
+      bodyWater?: number | null;
+      boneMass?: number | null;
+      muscleMass?: number | null;
+      visceralFat?: number | null;
+      metabolicAge?: number | null;
+    }
+    interface ParsedBodyComp {
+      date: string | null;
+      weightKg: number | null;
+      bodyFatPct: number | null;
+      bodyComposition?: DailyGarminMetrics['bodyComposition'];
+      raw: RawGarminWeightMetric;
+    }
+    const gramsOrKgToKg = (val: unknown, minKg: number, maxKg: number): number | null => {
+      const n = asNullableNumber(val);
+      if (n === null || n <= 0) return null;
+      const kg = n > 500 ? n / 1000 : n;
+      if (kg < minKg || kg > maxKg) return null;
+      return Math.round(kg * 10) / 10;
+    };
+    const parseWeightMetric = (
+      m: RawGarminWeightMetric | null | undefined,
+      fallbackDate?: string
+    ): ParsedBodyComp | null => {
+      if (!m || typeof m !== 'object') return null;
+      const weightKg = gramsOrKgToKg(m.weight, 20, 300);
+      const bfRaw = asNullableNumber(m.bodyFat);
+      const bodyFatPct = bfRaw !== null && bfRaw > 2 && bfRaw < 70 ? Math.round(bfRaw * 10) / 10 : null;
+      const bmiRaw = asNullableNumber(m.bmi);
+      const bmi = bmiRaw !== null && bmiRaw > 5 && bmiRaw < 80 ? Math.round(bmiRaw * 10) / 10 : null;
+      const muscleMassKg = gramsOrKgToKg(m.muscleMass, 5, 150);
+      const boneMassKg = gramsOrKgToKg(m.boneMass, 0.5, 20);
+      const bwRaw = asNullableNumber(m.bodyWater);
+      const bodyWaterPct = bwRaw !== null && bwRaw > 10 && bwRaw < 90 ? Math.round(bwRaw * 10) / 10 : null;
+      const vfRaw = asNullableNumber(m.visceralFat);
+      const visceralFat = vfRaw !== null && vfRaw > 0 && vfRaw < 60 ? Math.round(vfRaw * 10) / 10 : null;
+      const maRaw = asNullableNumber(m.metabolicAge);
+      const metabolicAge = maRaw !== null && maRaw >= 10 && maRaw <= 120 ? Math.round(maRaw) : null;
+
+      if (weightKg === null && bodyFatPct === null && bmi === null && muscleMassKg === null) {
+        return null;
+      }
+      const hasExtended =
+        bmi !== null ||
+        muscleMassKg !== null ||
+        bodyWaterPct !== null ||
+        boneMassKg !== null ||
+        visceralFat !== null ||
+        metabolicAge !== null;
+      const calDate =
+        typeof m.calendarDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.calendarDate)
+          ? m.calendarDate
+          : fallbackDate && /^\d{4}-\d{2}-\d{2}$/.test(fallbackDate)
+            ? fallbackDate
+            : null;
+      return {
+        date: calDate,
+        weightKg,
+        bodyFatPct,
+        bodyComposition: hasExtended
+          ? {
+              bmi,
+              muscleMassKg,
+              bodyWaterPct,
+              boneMassKg,
+              visceralFat,
+              metabolicAge,
+            }
+          : undefined,
+        raw: m,
+      };
+    };
+
+    const historicalWeighIns = new Map<string, ParsedBodyComp>();
+
     for (const chunk of dayChunks) {
-      const bbResp = await this.getJsonCaptured<unknown>(
-        `/wellness-service/wellness/bodyBattery/reports/daily?startDate=${chunk.start}&endDate=${chunk.end}`,
-        endpointErrors,
-        `bodyBattery(${chunk.start})`
-      );
+      const [bbResp, weightRangeResp] = await Promise.all([
+        this.getJsonCaptured<unknown>(
+          `/wellness-service/wellness/bodyBattery/reports/daily?startDate=${chunk.start}&endDate=${chunk.end}`,
+          endpointErrors,
+          `bodyBattery(${chunk.start})`
+        ),
+        this.getJsonCaptured<{
+          dailyWeightSummaries?: Array<{
+            summaryDate?: string | null;
+            latestWeight?: RawGarminWeightMetric | null;
+            allWeightMetrics?: RawGarminWeightMetric[] | null;
+          }> | null;
+          previousDateWeight?: RawGarminWeightMetric | null;
+        }>(
+          `/weight-service/weight/range/${chunk.start}/${chunk.end}?includeAll=true`,
+          endpointErrors,
+          `weight(${chunk.start})`
+        ),
+      ]);
       const bbList = Array.isArray(bbResp) ? (bbResp as Array<Record<string, unknown>>) : [];
       const bbByDate = new Map<string, Record<string, unknown>>();
       for (const item of bbList) {
         const key = String(item.date ?? item.calendarDate ?? '');
         if (key) bbByDate.set(key, item);
+      }
+
+      const weightByDate = new Map<string, ParsedBodyComp>();
+      for (const summary of weightRangeResp?.dailyWeightSummaries ?? []) {
+        const fallbackDate = typeof summary.summaryDate === 'string' ? summary.summaryDate : undefined;
+        const candidate =
+          summary.latestWeight ??
+          (Array.isArray(summary.allWeightMetrics) && summary.allWeightMetrics.length > 0
+            ? summary.allWeightMetrics[summary.allWeightMetrics.length - 1]
+            : null);
+        const parsed = parseWeightMetric(candidate, fallbackDate);
+        if (parsed?.date) {
+          weightByDate.set(parsed.date, parsed);
+        }
+      }
+      const prevWeigh = parseWeightMetric(weightRangeResp?.previousDateWeight);
+      if (prevWeigh?.date && !weightByDate.has(prevWeigh.date)) {
+        historicalWeighIns.set(prevWeigh.date, prevWeigh);
       }
 
       // Build list of dates in chunk and fetch in bounded batches of 3 days
@@ -596,7 +710,7 @@ export class GarminPersonalApiClient {
         const batchDates = dates.slice(i, i + 3);
         const batchResults = await Promise.all(
           batchDates.map(async (d) => {
-            const [hrResp, sleepResp, weightResp, summaryResp, stressResp] = await Promise.all([
+            const [hrResp, sleepResp, summaryResp, stressResp] = await Promise.all([
               this.getJsonCaptured<Record<string, unknown>>(
                 `/wellness-service/wellness/dailyHeartRate?date=${d}`,
                 endpointErrors,
@@ -606,11 +720,6 @@ export class GarminPersonalApiClient {
                 `/sleep-service/sleep/dailySleep?date=${d}`,
                 endpointErrors,
                 `sleep(${d})`
-              ),
-              this.getJsonCaptured<{ totalAverage?: { weight?: number } }>(
-                `/weight-service/weight/dateRange?startDate=${d}&endDate=${d}`,
-                endpointErrors,
-                `weight(${d})`
               ),
               this.getJsonCaptured<Record<string, unknown>>(
                 `/usersummary-service/usersummary/daily?calendarDate=${d}`,
@@ -625,11 +734,12 @@ export class GarminPersonalApiClient {
             ]);
 
             const bbDay = bbByDate.get(d);
+            const weightDay = weightByDate.get(d) ?? null;
             rawByDate[d] = {
               ...(rawByDate[d] ?? {}),
               hr: hrResp,
               sleep: sleepResp,
-              weight: weightResp,
+              weight: weightDay?.raw ?? null,
               summary: summaryResp,
               stress: stressResp,
               bodyBattery: bbDay ?? null,
@@ -657,9 +767,9 @@ export class GarminPersonalApiClient {
               asNullableNumber(hrResp?.totalSteps) ??
               workoutSteps;
 
-            const weightGrams = weightResp?.totalAverage?.weight;
-            const weightKg =
-              weightGrams && weightGrams > 20_000 ? Math.round((weightGrams / 1000) * 10) / 10 : null;
+            const weightKg = weightDay?.weightKg ?? null;
+            const bodyFatPct = weightDay?.bodyFatPct ?? null;
+            const bodyComposition = weightDay?.bodyComposition;
 
             const bbWake =
               asNullableNumber(summaryResp?.bodyBatteryAtWakeTime) ??
@@ -787,6 +897,8 @@ export class GarminPersonalApiClient {
                 totalWeighted: moderateIm + vigorousIm * 2,
               },
               weightKg,
+              bodyFatPct,
+              bodyComposition,
               workouts: dayWorkouts,
             };
             return metric;
@@ -794,6 +906,18 @@ export class GarminPersonalApiClient {
         );
         out.push(...batchResults);
       }
+    }
+
+    // Preserve most recent weigh-in before the requested sync window (e.g. weekly/monthly smart scale)
+    // as a non-destructive body-composition-only patch on its true calendarDate
+    const includedDates = new Set(out.map((m) => m.date));
+    for (const [histDate, histWeigh] of historicalWeighIns.entries()) {
+      if (includedDates.has(histDate)) continue;
+      const patch = createEmptyDailyMetrics(histDate, new Date().toISOString());
+      patch.weightKg = histWeigh.weightKg;
+      patch.bodyFatPct = histWeigh.bodyFatPct;
+      patch.bodyComposition = histWeigh.bodyComposition;
+      out.push(patch);
     }
 
     return { metrics: out, rawByDate, endpointErrors };

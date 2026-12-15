@@ -39,7 +39,9 @@ export function AnalyticsView({
   const [waistInput, setWaistInput] = useState(
     bundle.body.latestWaistCm ? String(bundle.body.latestWaistCm) : ''
   );
-  const [bfInput, setBfInput] = useState('');
+  const [bfInput, setBfInput] = useState(
+    bundle.body.latestBodyFatPct ? String(bundle.body.latestBodyFatPct) : ''
+  );
   const [proteinHit, setProteinHit] = useState(latestRec?.bodyPulse?.proteinHit ?? true);
   const [hydrationOk, setHydrationOk] = useState(latestRec?.bodyPulse?.hydrationOk ?? true);
   const [creatineActive, setCreatineActive] = useState(bundle.body.creatineActive);
@@ -405,14 +407,31 @@ export function AnalyticsView({
   const renderBodyNeatSvg = () => {
     const w = 640;
     const xStart = 44;
-    const xEnd = 620;
+    const xEnd = 598;
     const n = Math.max(2, recSlice.length);
     const scaleX = (i: number) => xStart + (i / (n - 1)) * (xEnd - xStart);
 
-    const wVals = recSlice.map((r) => r.garmin.weightKg).filter((v): v is number => v !== null);
+    const wVals = recSlice
+      .map((r) => r.garmin.weightKg)
+      .filter((v): v is number => typeof v === 'number');
     const wMin = Math.min(...wVals, 65) - 1;
     const wMax = Math.max(...wVals, 75) + 1;
     const mapWY = (v: number) => 110 - ((v - wMin) / (wMax - wMin || 1)) * 84;
+
+    const bfPoints: Array<{ idx: number; val: number }> = [];
+    recSlice.forEach((r, i) => {
+      const bf = r.bodyPulse?.bodyFatPct ?? r.garmin.bodyFatPct;
+      if (typeof bf === 'number' && bf > 2 && bf < 70) {
+        bfPoints.push({ idx: i, val: bf });
+      }
+    });
+    const bfMin = bfPoints.length ? Math.min(...bfPoints.map((p) => p.val)) - 1.5 : 10;
+    const bfMax = bfPoints.length ? Math.max(...bfPoints.map((p) => p.val)) + 1.5 : 30;
+    const mapBfY = (v: number) => 110 - ((v - bfMin) / (bfMax - bfMin || 1)) * 84;
+    const bfPath = bfPoints
+      .map((p, idx) => `${idx === 0 ? 'M' : 'L'}${scaleX(p.idx).toFixed(1)},${mapBfY(p.val).toFixed(1)}`)
+      .join(' ');
+
     const maxNeat = Math.max(...recSlice.map((r) => r.garmin.steps.neatSteps), 9000);
 
     let ewma: number | null = null;
@@ -426,16 +445,47 @@ export function AnalyticsView({
     });
 
     return (
-      <svg viewBox={`0 0 ${w} 195`} className="w-full h-auto" role="img" aria-label="體重與日常步數趨勢">
+      <svg viewBox={`0 0 ${w} 195`} className="w-full h-auto" role="img" aria-label="體重、體脂與日常步數趨勢">
         <text x="38" y="30" textAnchor="end" fontSize="11" fontWeight="700" fill="var(--muted)">
           {wMax.toFixed(0)}
         </text>
         <text x="38" y="112" textAnchor="end" fontSize="11" fontWeight="700" fill="var(--muted)">
           {wMin.toFixed(0)}
         </text>
+        {bfPoints.length > 0 && (
+          <>
+            <text x="604" y="30" textAnchor="start" fontSize="11" fontWeight="800" fill="#F97316">
+              {bfMax.toFixed(0)}%
+            </text>
+            <text x="604" y="112" textAnchor="start" fontSize="11" fontWeight="800" fill="#F97316">
+              {bfMin.toFixed(0)}%
+            </text>
+          </>
+        )}
         {ewmaPath && (
           <path d={ewmaPath} fill="none" stroke="var(--chart-1)" strokeWidth="3.2" strokeLinecap="round" />
         )}
+        {bfPoints.length >= 2 && (
+          <path
+            d={bfPath}
+            fill="none"
+            stroke="#F97316"
+            strokeWidth="2.6"
+            strokeDasharray="5 4"
+            strokeLinecap="round"
+          />
+        )}
+        {bfPoints.map((p) => (
+          <circle
+            key={`bf-${p.idx}`}
+            cx={scaleX(p.idx)}
+            cy={mapBfY(p.val)}
+            r="4"
+            fill="#F97316"
+            stroke="#fff"
+            strokeWidth="1.5"
+          />
+        ))}
         {recSlice.map((r, i) => {
           const h = (r.garmin.steps.neatSteps / (maxNeat || 1)) * 52;
           const barW = Math.max(4, Math.min(14, (xEnd - xStart) / n - 2));
@@ -453,7 +503,7 @@ export function AnalyticsView({
           );
         })}
         <text x={xStart} y="191" fontSize="11" fontWeight="700" fill="var(--muted)">
-          藍線：體重趨勢 (kg) · 柱狀：日常步數 (扣除運動)
+          藍線：體重 (kg) · 橘線：體脂率 (%) · 柱狀：日常步數
         </text>
       </svg>
     );
@@ -718,29 +768,43 @@ export function AnalyticsView({
 
           <div className="cartoon-card p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-black">體重趨勢與日常步數 (NEAT)</h3>
+              <h3 className="text-sm font-black">體重、體脂趨勢與日常步數 (NEAT)</h3>
               <span className="px-2.5 py-1 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] text-xs font-extrabold tabular-nums">
                 {bundle.body.weeklyChangePct !== null ? `${bundle.body.weeklyChangePct}%/週` : '—'}
               </span>
             </div>
             {renderBodyNeatSvg()}
-            <div className="grid grid-cols-3 gap-2 text-center">
+            <div className="grid grid-cols-2 gap-2 text-center">
               <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                <div className="text-[11px] font-bold text-[var(--muted)]">體重 / 腰圍</div>
+                <div className="text-[11px] font-bold text-[var(--muted)]">
+                  ⚖️ 體重{bundle.body.latestWeightDate ? ` (${bundle.body.latestWeightDate.slice(5)})` : ''}
+                </div>
                 <div className="text-sm font-black tabular-nums mt-0.5">
-                  {bundle.body.ewma7dKg ?? '—'}kg · {bundle.body.latestWaistCm ?? '—'}cm
+                  {bundle.body.latestWeightKg !== null ? `${bundle.body.latestWeightKg} kg` : '尚未記錄'}
                 </div>
               </div>
               <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                <div className="text-[11px] font-bold text-[var(--muted)]">日常步數</div>
+                <div className="text-[11px] font-bold text-[var(--muted)]">
+                  🔥 體脂率{bundle.body.latestBodyFatDate ? ` (${bundle.body.latestBodyFatDate.slice(5)})` : ''}
+                </div>
+                <div className="text-sm font-black tabular-nums mt-0.5 text-[#EA580C]">
+                  {bundle.body.latestBodyFatPct !== null ? `${bundle.body.latestBodyFatPct}%` : '尚未記錄'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="text-[11px] font-bold text-[var(--muted)]">
+                  {bundle.body.latestMuscleMassKg !== null ? '💪 肌肉量 · 📏 腰圍' : '📏 腰圍 · 🥩 蛋白'}
+                </div>
+                <div className="text-sm font-black tabular-nums mt-0.5">
+                  {bundle.body.latestMuscleMassKg !== null
+                    ? `${bundle.body.latestMuscleMassKg}kg · ${bundle.body.latestWaistCm ?? '—'}cm`
+                    : `${bundle.body.latestWaistCm ?? '—'}cm · ${bundle.body.proteinHitDays7d}/7 天`}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="text-[11px] font-bold text-[var(--muted)]">👟 日常步數</div>
                 <div className="text-sm font-black tabular-nums mt-0.5">
                   {bundle.body.avgNeatSteps14d?.toLocaleString() ?? '—'} 步
-                </div>
-              </div>
-              <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                <div className="text-[11px] font-bold text-[var(--muted)]">蛋白達標</div>
-                <div className="text-sm font-black tabular-nums mt-0.5">
-                  {bundle.body.proteinHitDays7d}/7 天
                 </div>
               </div>
             </div>

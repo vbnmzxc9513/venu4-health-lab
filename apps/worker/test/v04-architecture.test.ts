@@ -525,4 +525,79 @@ describe('v0.4.0 Architecture Hardening: Failure Injection, Multi-Source Merge, 
       globalThis.fetch = origFetch;
     }
   });
+
+  it('v0.12.1: parses Garmin Personal API /weight-service/weight/range/ body fat, muscle mass, BMI & previousDateWeight', async () => {
+    const { GarminPersonalApiClient } = await import('../src/garmin.js');
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/personal-api-key/token')) {
+        return new Response(JSON.stringify({ access_token: 'mock-bearer' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/weight-service/weight/range/')) {
+        return new Response(
+          JSON.stringify({
+            dailyWeightSummaries: [
+              {
+                summaryDate: '2026-12-15',
+                latestWeight: {
+                  calendarDate: '2026-12-15',
+                  weight: 71200,
+                  bodyFat: 18.4,
+                  bmi: 22.9,
+                  muscleMass: 33400,
+                  bodyWater: 59.6,
+                  boneMass: 3100,
+                  visceralFat: 6,
+                  metabolicAge: 28,
+                },
+              },
+            ],
+            previousDateWeight: {
+              calendarDate: '2026-12-01',
+              weight: 71800,
+              bodyFat: 18.9,
+              bmi: 23.1,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const client = new GarminPersonalApiClient('test-key', 'https://garmin.mock', undefined, {
+        retryBaseDelayMs: 0,
+      });
+      const fetched = await client.fetchRangeDetailed('2026-12-14', '2026-12-15');
+      const d15 = fetched.metrics.find((m) => m.date === '2026-12-15')!;
+      const hist = fetched.metrics.find((m) => m.date === '2026-12-01')!;
+
+      expect(d15.weightKg).toBe(71.2);
+      expect(d15.bodyFatPct).toBe(18.4);
+      expect(d15.bodyComposition?.bmi).toBe(22.9);
+      expect(d15.bodyComposition?.muscleMassKg).toBe(33.4);
+      expect(d15.bodyComposition?.bodyWaterPct).toBe(59.6);
+      expect(hist.weightKg).toBe(71.8);
+      expect(hist.bodyFatPct).toBe(18.9);
+
+      const svc = new VaultService(new InMemoryVaultRepository());
+      await svc.upsertGarminMetrics(fetched.metrics);
+      const bundle = await svc.computeDashboardBundle();
+      expect(bundle.body.latestWeightKg).toBe(71.2);
+      expect(bundle.body.latestBodyFatPct).toBe(18.4);
+      expect(bundle.body.latestBodyFatDate).toBe('2026-12-15');
+      expect(bundle.body.latestMuscleMassKg).toBe(33.4);
+      expect(bundle.body.latestBodyWaterPct).toBe(59.6);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

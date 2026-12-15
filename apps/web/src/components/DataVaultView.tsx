@@ -722,43 +722,108 @@ export function DataVaultView({ bundle, onOpenSettings }: Props) {
         )}
       </section>
 
-      {/* 8. BODY & EXTRA SENSORS STATUS */}
-      <section className="cartoon-card p-4 space-y-3">
-        <h3 className="text-sm font-black">🧬 體態與手錶進階感測器</h3>
-        <div className="grid grid-cols-2 gap-2 text-xs">
-          <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-            <div className="text-[11px] font-bold text-[var(--muted)]">⚖️ 體重</div>
-            <div className="text-sm font-black tabular-nums mt-0.5">
-              {g.weightKg !== null && g.weightKg !== undefined ? `${g.weightKg} kg` : '尚未記錄'}
+      {/* 8. BODY COMPOSITION & EXTRA SENSORS STATUS */}
+      {(() => {
+        const dayWeight = typeof g.weightKg === 'number' ? g.weightKg : null;
+        const displayWeight = dayWeight ?? bundle.body.latestWeightKg;
+        const weightIsFallback = dayWeight === null && displayWeight !== null;
+
+        const dayBodyFat =
+          typeof rec.bodyPulse?.bodyFatPct === 'number'
+            ? rec.bodyPulse.bodyFatPct
+            : typeof g.bodyFatPct === 'number'
+              ? g.bodyFatPct
+              : null;
+        const displayBodyFat = dayBodyFat ?? bundle.body.latestBodyFatPct;
+        const bodyFatIsFallback = dayBodyFat === null && displayBodyFat !== null;
+
+        const displayMuscle = g.bodyComposition?.muscleMassKg ?? bundle.body.latestMuscleMassKg;
+        const displayBmi = g.bodyComposition?.bmi ?? bundle.body.latestBmi;
+        const displayWater = g.bodyComposition?.bodyWaterPct ?? bundle.body.latestBodyWaterPct;
+        const displayWaist = rec.bodyPulse?.waistCm ?? bundle.body.latestWaistCm;
+
+        return (
+          <section className="cartoon-card p-4 space-y-3">
+            <h3 className="text-sm font-black">🧬 體態組成與進階感測器</h3>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-[var(--muted)]">
+                  <span>⚖️ 體重</span>
+                  {weightIsFallback && bundle.body.latestWeightDate && (
+                    <span className="text-[10px] font-extrabold text-[var(--primary)]">
+                      {bundle.body.latestWeightDate.slice(5).replace('-', '/')}
+                    </span>
+                  )}
+                </div>
+                <div className="text-sm font-black tabular-nums mt-0.5">
+                  {displayWeight !== null ? `${displayWeight} kg` : '尚未記錄'}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-[var(--muted)]">
+                  <span>🔥 體脂率</span>
+                  {bodyFatIsFallback && bundle.body.latestBodyFatDate && (
+                    <span className="text-[10px] font-extrabold text-[var(--primary)]">
+                      {bundle.body.latestBodyFatDate.slice(5).replace('-', '/')}
+                    </span>
+                  )}
+                </div>
+                <div className="text-sm font-black tabular-nums mt-0.5">
+                  {displayBodyFat !== null ? `${displayBodyFat}%` : '尚未記錄'}
+                </div>
+              </div>
+
+              {displayMuscle !== null && (
+                <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                  <div className="text-[11px] font-bold text-[var(--muted)]">💪 肌肉量</div>
+                  <div className="text-sm font-black tabular-nums mt-0.5">{displayMuscle} kg</div>
+                </div>
+              )}
+
+              {(displayBmi !== null || displayWater !== null) && (
+                <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                  <div className="text-[11px] font-bold text-[var(--muted)]">
+                    {displayWater !== null ? '💧 體水分' : '📊 BMI'}
+                  </div>
+                  <div className="text-sm font-black tabular-nums mt-0.5">
+                    {displayWater !== null ? `${displayWater}%` : displayBmi}
+                    {displayWater !== null && displayBmi !== null ? ` · BMI ${displayBmi}` : ''}
+                  </div>
+                </div>
+              )}
+
+              <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="text-[11px] font-bold text-[var(--muted)]">📏 腰圍</div>
+                <div className="text-sm font-black tabular-nums mt-0.5">
+                  {displayWaist !== null ? `${displayWaist} cm` : '尚未記錄'}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="text-[11px] font-bold text-[var(--muted)]">🩸 夜間血氧 SpO2</div>
+                <div className="text-sm font-black tabular-nums mt-0.5">
+                  {typeof g.spo2NightAvg === 'number' ? `${g.spo2NightAvg}%` : '手錶未開啟'}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)] col-span-2 sm:col-span-1">
+                <div className="text-[11px] font-bold text-[var(--muted)]">🌡️ 皮膚溫度變化</div>
+                <div className="text-sm font-black tabular-nums mt-0.5">
+                  {typeof g.skinTempDeviationC === 'number'
+                    ? `${g.skinTempDeviationC >= 0 ? '+' : ''}${g.skinTempDeviationC.toFixed(1)}°C`
+                    : '手錶未開啟'}
+                </div>
+              </div>
             </div>
-          </div>
-          <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-            <div className="text-[11px] font-bold text-[var(--muted)]">📏 腰圍</div>
-            <div className="text-sm font-black tabular-nums mt-0.5">
-              {rec.bodyPulse?.waistCm ? `${rec.bodyPulse.waistCm} cm` : '尚未記錄'}
-            </div>
-          </div>
-          <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-            <div className="text-[11px] font-bold text-[var(--muted)]">🩸 夜間血氧 SpO2</div>
-            <div className="text-sm font-black tabular-nums mt-0.5">
-              {typeof g.spo2NightAvg === 'number' ? `${g.spo2NightAvg}%` : '手錶未開啟'}
-            </div>
-          </div>
-          <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-            <div className="text-[11px] font-bold text-[var(--muted)]">🌡️ 皮膚溫度變化</div>
-            <div className="text-sm font-black tabular-nums mt-0.5">
-              {typeof g.skinTempDeviationC === 'number'
-                ? `${g.skinTempDeviationC >= 0 ? '+' : ''}${g.skinTempDeviationC.toFixed(1)}°C`
-                : '手錶未開啟'}
-            </div>
-          </div>
-        </div>
-        {(g.weightKg === null || g.weightKg === undefined || g.spo2NightAvg === null) && (
-          <p className="text-[11px] font-bold text-[var(--muted)] leading-relaxed">
-            💡 提示：體重可從右上角 ⚙️ 連結 Android Health Connect 同步藍牙體重計；血氧與皮膚溫度需於 Garmin 手錶睡眠感測設定開啟。
-          </p>
-        )}
-      </section>
+            {(displayWeight === null || displayBodyFat === null || g.spo2NightAvg === null) && (
+              <p className="text-[11px] font-bold text-[var(--muted)] leading-relaxed">
+                💡 提示：體重與體脂可從 Garmin Connect 體重計、右上角 ⚙️ 連結 Android Health Connect，或在「📈 趨勢 → 熱量體態」／直接請 Gemini 幫你記錄；血氧與皮膚溫度需於 Garmin 手錶睡眠感測設定開啟。
+              </p>
+            )}
+          </section>
+        );
+      })()}
     </div>
   );
 }

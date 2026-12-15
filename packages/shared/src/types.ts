@@ -209,6 +209,17 @@ export interface DailyGarminMetrics {
     totalWeighted: number;
   };
   weightKg?: number | null;
+  /** Body fat percentage (%) from Garmin scale / Connect or Health Connect */
+  bodyFatPct?: number | null;
+  /** Extended body composition from Garmin weight-service (Index scale / manual entry) */
+  bodyComposition?: {
+    bmi?: number | null;
+    muscleMassKg?: number | null;
+    bodyWaterPct?: number | null;
+    boneMassKg?: number | null;
+    visceralFat?: number | null;
+    metabolicAge?: number | null;
+  };
   workouts: WorkoutSummary[];
 }
 
