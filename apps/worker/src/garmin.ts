@@ -216,13 +216,14 @@ export class GarminPersonalApiClient {
       }
     }
 
+    const cleanKey = this.apiKey.trim().replace(/^ApiKey\s+/i, '');
     const res = await this.fetchWithRetry(
       `${this.baseUrl}/personalapitoken-service/personal-api/personal-api-key/token`,
       {
         method: 'POST',
         headers: {
-          Authorization: `ApiKey ${this.apiKey}`,
-          Accept: 'application/json',
+          Authorization: `ApiKey ${cleanKey}`,
+          Accept: '*/*',
         },
       }
     );
@@ -249,18 +250,21 @@ export class GarminPersonalApiClient {
     return { token, source: 'fresh_exchange' };
   }
 
-  private async getJson<T>(path: string, retryAuth = true): Promise<T | null> {
+  private async getJson<T>(path: string, retryAuth = true, accept = 'application/json'): Promise<T | null> {
     const { token } = await this.getBearerToken(false);
     const res = await this.fetchWithRetry(`${this.baseUrl}${path}`, {
       headers: {
         Authorization: `Bearer ${token}`,
-        Accept: 'application/json',
+        Accept: accept,
       },
     });
 
+    if (res.status === 406 && accept !== '*/*') {
+      return this.getJson<T>(path, retryAuth, '*/*');
+    }
     if (res.status === 401 && retryAuth) {
       await this.getBearerToken(true);
-      return this.getJson<T>(path, false);
+      return this.getJson<T>(path, false, accept);
     }
     if (res.status === 404 || res.status === 204) return null;
     if (!res.ok) {
@@ -327,7 +331,7 @@ export class GarminPersonalApiClient {
     const endpoints: GarminEndpointDiagnostic[] = await Promise.all(
       targets.map(async (t) => {
         try {
-          const res = await this.fetchWithRetry(
+          let res = await this.fetchWithRetry(
             `${this.baseUrl}${t.path}`,
             {
               headers: {
@@ -337,6 +341,18 @@ export class GarminPersonalApiClient {
             },
             1
           );
+          if (res.status === 406) {
+            res = await this.fetchWithRetry(
+              `${this.baseUrl}${t.path}`,
+              {
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  Accept: '*/*',
+                },
+              },
+              1
+            );
+          }
           if (!res.ok) {
             return {
               name: t.name,
