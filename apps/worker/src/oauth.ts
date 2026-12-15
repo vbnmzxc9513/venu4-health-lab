@@ -199,12 +199,15 @@ function json(
   });
 }
 
-function html(body: string, status = 200): Response {
+function html(body: string, status = 200, extraFormActionOrigin?: string): Response {
+  const csp = extraFormActionOrigin
+    ? `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${extraFormActionOrigin}; frame-ancestors 'none'; base-uri 'none'`
+    : STRICT_CSP;
   return new Response(body, {
     status,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
-      'Content-Security-Policy': STRICT_CSP,
+      'Content-Security-Policy': csp,
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
     },
@@ -603,8 +606,10 @@ export async function handleOAuthRequest(
       return html('<h3>伺服器尚未設定 API_ACCESS_TOKEN 或 Google 單人白名單，已拒絕授權</h3>', 503);
     }
 
-    const redirectHost = new URL(redirectUri).host;
-    return html(`<!DOCTYPE html>
+    const redirectParsed = new URL(redirectUri);
+    const redirectHost = redirectParsed.host;
+    return html(
+      `<!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>授權 Venu 4 Health Lab MCP</title>
 <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}
@@ -623,7 +628,10 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
   <input type="hidden" name="pending_id" value="${escapeHtml(pendingId)}" />
   <input type="password" name="owner_token" placeholder="API_ACCESS_TOKEN" required />
   <button type="submit">核准授權</button>
-</form></div></body></html>`);
+</form></div></body></html>`,
+      200,
+      redirectParsed.origin
+    );
   }
 
   // 4b. Fallback Owner Approval Form POST (ALWAYS requires API_ACCESS_TOKEN)
@@ -658,13 +666,29 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
 
   // 4c. Google Sign-In Callback -> Single-User Whitelist Check -> Explicit Consent Screen (prevents consent phishing!)
   if (path === '/oauth/google-callback' && request.method === 'GET') {
+    const gError = url.searchParams.get('error');
+    if (gError) {
+      const gDesc = url.searchParams.get('error_description') ?? '';
+      return html(
+        `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Google 授權未完成</title></head><body style="font-family:system-ui,sans-serif;padding:24px"><h3>Google 授權取消或失敗：${escapeHtml(gError)}</h3><p>${escapeHtml(gDesc)}</p><p>請回到原應用程式重新發起連線。</p></body></html>`,
+        400
+      );
+    }
+
     const gCode = url.searchParams.get('code') ?? '';
     const pendingId = url.searchParams.get('state') ?? '';
-    const pending = await kv.getJson<PendingAuthRequest>(`oauth:pending:${pendingId}`);
+    const pending = pendingId
+      ? await kv.getJson<PendingAuthRequest>(`oauth:pending:${pendingId}`)
+      : null;
     if (!gCode || !pending) {
-      return html('<h3>Google 授權失敗或已逾時</h3>', 400);
+      const reason = !gCode
+        ? '未收到 Google 授權碼'
+        : '此授權連結已被使用或已逾時（請勿重新整理此頁，直接回到原 App 重新點連線）';
+      return html(
+        `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授權逾時</title></head><body style="font-family:system-ui,sans-serif;padding:24px"><h3>Google 授權失敗或已逾時</h3><p style="color:#475569;font-size:14px">${escapeHtml(reason)}</p></body></html>`,
+        400
+      );
     }
-    await kv.delete(`oauth:pending:${pendingId}`);
 
     const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
@@ -677,7 +701,7 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
         grant_type: 'authorization_code',
       }),
     });
-    if (!tokenRes.ok) return html('<h3>無法向 Google 驗證登入狀態</h3>', 401);
+    if (!tokenRes.ok) return html('<h3>無法向 Google 驗證登入狀態，請重新發起連線</h3>', 401);
     const tokJson = (await tokenRes.json()) as { access_token?: string; refresh_token?: string };
 
     const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
@@ -692,6 +716,8 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
     ) {
       return html('<h3>拒絕存取：此帳號不在單人白名單（ALLOWED_USER_EMAIL）內</h3>', 403);
     }
+
+    await kv.delete(`oauth:pending:${pendingId}`);
 
     // Automatically activate Google Drive backup whenever Google grants a refresh_token
     if (tokJson.refresh_token) {
@@ -745,14 +771,15 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
       300
     );
 
-    const redirectHost = new URL(pending.redirectUri).host;
+    const redirectParsed = new URL(pending.redirectUri);
+    const redirectHost = redirectParsed.host;
     return html(`<!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>確認授權 — Venu 4 Health Lab</title>
 <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}
 .card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:24px;max-width:420px;width:100%}
-.meta{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;font-size:12px;color:#cbd5e1;margin:12px 0}
-button{width:100%;padding:11px;border-radius:8px;border:0;font-weight:600;cursor:pointer;margin-top:8px;font-size:14px}
+.meta{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;font-size:12px;color:#cbd5e1;margin:12px 0;line-height:1.6}
+button{width:100%;padding:12px;border-radius:10px;border:0;font-weight:700;cursor:pointer;margin-top:8px;font-size:15px}
 .allow{background:#2563eb;color:#fff}.deny{background:#334155;color:#cbd5e1}</style></head>
 <body><div class="card">
 <h2>確認授權存取你的健康資料</h2>
@@ -770,6 +797,8 @@ button{width:100%;padding:11px;border-radius:8px;border:0;font-weight:600;cursor
   }
 
   // 4d. Explicit Consent Confirmation POST
+  // Returns a 200 OK HTML meta-refresh redirect instead of a raw 302 so Chromium's
+  // `form-action 'self'` CSP never blocks cross-origin OAuth redirect chains (e.g. Gemini MCP).
   if (path === '/oauth/consent-confirm' && request.method === 'POST') {
     const form = await request.formData();
     const consentId = String(form.get('consent_id') ?? '');
@@ -780,15 +809,34 @@ button{width:100%;padding:11px;border-radius:8px;border:0;font-weight:600;cursor
 
     const dest = new URL(consent.redirectUri);
     if (consent.state) dest.searchParams.set('state', consent.state);
-    if (decision !== 'allow') {
+    const approved = decision === 'allow';
+    if (!approved) {
       dest.searchParams.set('error', 'access_denied');
-      return Response.redirect(dest.toString(), 302);
+    } else {
+      const code = randomBase64Url(24);
+      await kv.putJson(`oauth:code:${code}`, consent satisfies AuthCodeRecord, 300);
+      dest.searchParams.set('code', code);
     }
 
-    const code = randomBase64Url(24);
-    await kv.putJson(`oauth:code:${code}`, consent satisfies AuthCodeRecord, 300);
-    dest.searchParams.set('code', code);
-    return Response.redirect(dest.toString(), 302);
+    const escapedDest = escapeHtml(dest.toString());
+    const heading = approved ? '授權已核准！' : '已拒絕授權';
+    const subtext = approved
+      ? `正在自動返回 ${escapeHtml(consent.clientName)} 完成連線...`
+      : `正在返回 ${escapeHtml(consent.clientName)}...`;
+    return html(`<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="0;url=${escapedDest}">
+<title>${heading} — Venu 4 Health Lab</title>
+<style>body{font-family:system-ui,sans-serif;background:#eef6ff;color:#1e293b;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}
+.card{background:#fff;border:2.5px solid #0f172a;border-bottom:6px solid #0f172a;border-radius:24px;padding:28px;max-width:380px;width:100%;text-align:center}
+.btn{display:block;width:100%;box-sizing:border-box;padding:14px 16px;border-radius:16px;background:#2563eb;color:#fff;font-weight:800;font-size:15px;text-decoration:none;border:2px solid #0f172a;border-bottom:4px solid #0f172a;margin-top:18px}
+.sub{font-size:13px;color:#64748b;margin-top:8px;line-height:1.5}</style></head>
+<body><div class="card">
+<div style="font-size:40px">${approved ? '🦊✓' : '🦊'}</div>
+<h2 style="margin:8px 0 4px">${heading}</h2>
+<div class="sub">${subtext}</div>
+<a class="btn" href="${escapedDest}">立即返回完成連線 →</a>
+</div></body></html>`);
   }
 
   // 5. OAuth 2.0 Token Exchange (authorization_code with PKCE S256 + refresh_token rotation)

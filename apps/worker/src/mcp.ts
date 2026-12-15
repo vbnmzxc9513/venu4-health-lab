@@ -75,12 +75,30 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
       const latestHrv = b.hrvSeries[b.hrvSeries.length - 1] ?? null;
       const latestSrpe = b.srpeTrack[b.srpeTrack.length - 1] ?? null;
       const latestPmc = b.pmcTrack[b.pmcTrack.length - 1] ?? null;
+      const g = latestRec?.garmin ?? null;
       return {
         date: latestRec?.date ?? b.readiness.date,
         storageMode: b.storageMode,
         syncStatus: b.syncStatus,
         readiness: b.readiness,
         hrv: latestHrv,
+        dailyTelemetry: g
+          ? {
+              steps: g.steps,
+              calories: g.calories ?? null,
+              intensityMinutes: g.intensityMinutes ?? null,
+              heartRateRange: g.heartRateRange ?? null,
+              restingHr: g.restingHr,
+              hrvNightMs: g.hrvNightMs,
+              bodyBattery: g.bodyBattery,
+              stress: g.stress,
+              sleep: g.sleep,
+              respirationNightBrpm: g.respirationNightBrpm ?? null,
+              spo2NightAvg: g.spo2NightAvg ?? null,
+              weightKg: g.weightKg ?? null,
+              workouts: g.workouts,
+            }
+          : null,
         sleep: b.sleep,
         loadTrackA_sRPE: latestSrpe,
         loadTrackB_aerobicPMC: latestPmc,
@@ -450,7 +468,7 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
   },
 ];
 
-const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 export async function handleMcpJsonRpc(
   reqBody: JsonRpcRequest,
@@ -480,7 +498,7 @@ export async function handleMcpJsonRpc(
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: 'venu4-health-lab-mcp',
-            version: '0.4.0',
+            version: '0.11.1',
           },
         },
       },
@@ -502,6 +520,12 @@ export async function handleMcpJsonRpc(
             name: t.name,
             description: t.description,
             inputSchema: t.inputSchema,
+            annotations: {
+              readOnlyHint: t.requiredScope === 'health:read',
+              destructiveHint: false,
+              idempotentHint: t.requiredScope === 'health:read' || t.name === 'update_physiology_profile',
+              openWorldHint: t.name === 'sync_garmin_now',
+            },
           })),
         },
       },

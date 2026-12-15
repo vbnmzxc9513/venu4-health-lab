@@ -43,8 +43,9 @@ export { VaultCoordinator };
 function corsHeaders(env: WorkerEnv): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': env.CORS_ORIGIN || '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version',
+    'Access-Control-Expose-Headers': 'Mcp-Session-Id',
   };
 }
 
@@ -205,7 +206,7 @@ export default {
           {
             ok: true,
             service: 'venu4-health-lab-worker',
-            version: '0.11.0',
+            version: '0.11.1',
             garminConfigured: Boolean(env.GARMIN_PERSONAL_API_KEY),
             driveConfigured,
             googleLoginConfigured,
@@ -233,11 +234,14 @@ export default {
 
       // Remote MCP Server (Streamable HTTP JSON-RPC 2.0)
       if (path === '/mcp') {
+        if (request.method === 'DELETE') {
+          return new Response(null, { status: 204, headers: corsHeaders(env) });
+        }
         if (request.method === 'GET') {
           return jsonResponse(
             {
               name: 'venu4-health-lab-mcp',
-              version: '0.11.0',
+              version: '0.11.1',
               transport: 'streamable-http',
               status: 'ready',
               authenticatedAs: authCheck.subject,

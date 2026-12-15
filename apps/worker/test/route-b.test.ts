@@ -373,4 +373,130 @@ describe('Route B: OAuth 2.0 DCR + PKCE S256, Garmin Upgrades, Drive Archives & 
     expect(healthJson.googleLoginConfigured).toBe(true);
     expect(healthJson.driveConfigured).toBe(true);
   });
+
+  it('v0.11.1: completes Gemini Connected Apps MCP OAuth with CSP-safe consent redirect (no form-action 302 block) and MCP tool annotations', async () => {
+    const origin = 'https://venu4-health.example.workers.dev';
+    const env: WorkerEnv = {
+      GOOGLE_CLIENT_ID: 'test-client-id.apps.googleusercontent.com',
+      GOOGLE_CLIENT_SECRET: 'test-client-secret',
+      ALLOWED_USER_EMAIL: 'owner@example.com',
+      API_ACCESS_TOKEN: 'owner-static-secret',
+    };
+    const geminiRedirect =
+      'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test123';
+
+    // 1. DCR with Google Gemini redirect URIs
+    const regRes = await worker.fetch(
+      new Request(`${origin}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: 'Google',
+          redirect_uris: [
+            geminiRedirect,
+            'https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-test123',
+          ],
+        }),
+      }),
+      env
+    );
+    expect(regRes.status).toBe(201);
+    const { client_id } = (await regRes.json()) as { client_id: string };
+
+    // 2. Authorize -> redirects to Google OAuth
+    const verifier = 'gemini-mcp-pkce-verifier-0123456789-abcdefghij';
+    const challenge = await sha256Base64Url(verifier);
+    const authUrl = new URL(`${origin}/oauth/authorize`);
+    authUrl.searchParams.set('client_id', client_id);
+    authUrl.searchParams.set('redirect_uri', geminiRedirect);
+    authUrl.searchParams.set('state', 'gemini-state-xyz');
+    authUrl.searchParams.set('code_challenge', challenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+
+    const authRes = await worker.fetch(new Request(authUrl.toString()), env);
+    expect(authRes.status).toBe(302);
+    const googleUrl = new URL(authRes.headers.get('Location')!);
+    const pendingState = googleUrl.searchParams.get('state')!;
+
+    // 3. Google callback -> renders consent screen
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ access_token: 'g_acc_gemini' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('googleapis.com/oauth2/v3/userinfo')) {
+        return new Response(JSON.stringify({ email: 'owner@example.com', email_verified: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const cbRes = await worker.fetch(
+      new Request(`${origin}/oauth/google-callback?code=g_code_1&state=${pendingState}`),
+      env
+    );
+    expect(cbRes.status).toBe(200);
+    const consentHtml = await cbRes.text();
+    const consentId = consentHtml.match(/name="consent_id" value="([^"]+)"/)![1]!;
+
+    // 4. Consent confirm POST returns 200 OK HTML meta-refresh (never blocked by Chromium form-action 'self')
+    const confirmForm = new FormData();
+    confirmForm.set('consent_id', consentId);
+    confirmForm.set('decision', 'allow');
+    const confirmRes = await worker.fetch(
+      new Request(`${origin}/oauth/consent-confirm`, { method: 'POST', body: confirmForm }),
+      env
+    );
+    expect(confirmRes.status).toBe(200);
+    const confirmHtml = await confirmRes.text();
+    const metaMatch = confirmHtml.match(/content="0;url=([^"]+)"/);
+    expect(metaMatch).not.toBeNull();
+    const returnUrl = new URL(metaMatch![1]!.replace(/&amp;/g, '&'));
+    expect(returnUrl.origin).toBe('https://oauth-redirect.googleusercontent.com');
+    expect(returnUrl.searchParams.get('state')).toBe('gemini-state-xyz');
+    const authCode = returnUrl.searchParams.get('code')!;
+    expect(authCode).toBeTruthy();
+
+    // 5. Token exchange -> MCP initialize + tools/list with annotations
+    const tokRes = await worker.fetch(
+      new Request(`${origin}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: authCode,
+          client_id,
+          redirect_uri: geminiRedirect,
+          code_verifier: verifier,
+        }),
+      }),
+      env
+    );
+    expect(tokRes.status).toBe(200);
+    const { access_token } = (await tokRes.json()) as { access_token: string };
+
+    const listRes = await worker.fetch(
+      new Request(`${origin}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      }),
+      env
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      result: { tools: Array<{ name: string; annotations?: { readOnlyHint: boolean; destructiveHint: boolean } }> };
+    };
+    const briefingTool = listJson.result.tools.find((t) => t.name === 'get_today_briefing');
+    expect(briefingTool?.annotations?.readOnlyHint).toBe(true);
+    expect(briefingTool?.annotations?.destructiveHint).toBe(false);
+  });
 });

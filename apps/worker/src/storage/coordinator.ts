@@ -59,6 +59,11 @@ class SqliteCoordinatorRepository implements VaultRepository {
         last_error TEXT,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS oauth_kv (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        expires_at_ms INTEGER
+      );
     `);
   }
 
@@ -409,6 +414,48 @@ export class VaultCoordinator implements DurableObject {
         case 'flush_drive':
           result = await this.repo.flushPendingDriveQueue();
           break;
+        case 'kv_get': {
+          const p = payload as { key: string };
+          const rows = [
+            ...this.ctx.storage.sql.exec<{ value: string; expires_at_ms: number | null }>(
+              'SELECT value, expires_at_ms FROM oauth_kv WHERE key = ?',
+              p.key
+            ),
+          ];
+          const row = rows[0];
+          if (!row) {
+            result = null;
+          } else if (row.expires_at_ms !== null && Date.now() > row.expires_at_ms) {
+            this.ctx.storage.sql.exec('DELETE FROM oauth_kv WHERE key = ?', p.key);
+            result = null;
+          } else {
+            result = row.value;
+          }
+          break;
+        }
+        case 'kv_put': {
+          const p = payload as { key: string; value: string; ttlSeconds?: number };
+          const expiresAtMs = p.ttlSeconds ? Date.now() + p.ttlSeconds * 1000 : null;
+          this.ctx.storage.sql.exec(
+            'INSERT OR REPLACE INTO oauth_kv (key, value, expires_at_ms) VALUES (?, ?, ?)',
+            p.key,
+            p.value,
+            expiresAtMs
+          );
+          // Opportunistically prune expired ephemeral OAuth keys
+          this.ctx.storage.sql.exec(
+            'DELETE FROM oauth_kv WHERE expires_at_ms IS NOT NULL AND expires_at_ms < ?',
+            Date.now()
+          );
+          result = { ok: true };
+          break;
+        }
+        case 'kv_delete': {
+          const p = payload as { key: string };
+          this.ctx.storage.sql.exec('DELETE FROM oauth_kv WHERE key = ?', p.key);
+          result = { ok: true };
+          break;
+        }
         default:
           return Response.json({ error: `Unknown coordinator action: ${action}` }, { status: 400 });
       }
