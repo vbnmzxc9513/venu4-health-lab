@@ -368,7 +368,7 @@ export default function App() {
     try {
       if (mode === 'local_device') {
         if (isAndroidNativeRuntime()) {
-          const res = await syncFromNativeHealthConnect(7);
+          const res = await syncFromNativeHealthConnect(30);
           setSyncNotice(res.message);
           if (res.synced) await loadInitial();
         } else {
@@ -377,11 +377,29 @@ export default function App() {
         }
         return;
       }
+
       const res = await postRemote('/api/sync', { days });
+      let hcSuffix = '';
+      if (isAndroidNativeRuntime()) {
+        try {
+          const hcRes = await syncFromNativeHealthConnect(30, { silentIfUnauthorized: true });
+          if (hcRes.synced && hcRes.count > 0) {
+            hcSuffix =
+              hcRes.bodyFatDays > 0
+                ? ` ＋ Health Connect（體脂 ${hcRes.latestBodyFatPct}%）`
+                : hcRes.weightDays > 0
+                  ? ` ＋ Health Connect（體重 ${hcRes.weightDays} 天）`
+                  : ` ＋ Health Connect（${hcRes.count} 天）`;
+          }
+        } catch {
+          // Keep Garmin sync successful even if Health Connect transiently fails
+        }
+      }
+
       if (!res.localDemo) {
         const next = await fetchDashboard();
         hydrateUiFromBundle(next);
-        setSyncNotice('已同步最新雲端健康紀錄 ✓');
+        setSyncNotice(`已同步 Garmin 雲端${hcSuffix} ✓`);
       }
     } catch (err) {
       setApiError(err instanceof Error ? err.message : '同步失敗');

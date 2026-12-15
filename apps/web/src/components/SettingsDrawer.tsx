@@ -198,7 +198,7 @@ export function SettingsDrawer(props: Props) {
     setHcBusy(true);
     setHcMsg(null);
     try {
-      const res = await syncFromNativeHealthConnect(7);
+      const res = await syncFromNativeHealthConnect(30);
       setHcMsg(res.message);
       if (res.synced) onServerReconnected();
     } catch (err) {
@@ -375,7 +375,7 @@ export function SettingsDrawer(props: Props) {
                   onClick={handleNativeHcSync}
                   className="btn-3d btn-3d-primary px-4 py-2 text-xs"
                 >
-                  {hcBusy ? '同步中...' : '同步最近 7 天'}
+                  {hcBusy ? '同步中...' : '同步最近 30 天'}
                 </button>
                 {hcInfo.isAndroidNative && (
                   <button

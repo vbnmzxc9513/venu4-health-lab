@@ -279,24 +279,39 @@ class HealthConnectPlugin : Plugin() {
                     return buckets.getOrPut(dateKey) { DayBucket(dateKey) }
                 }
 
+                val hasWeightPerm = granted.contains(HealthPermission.getReadPermission(WeightRecord::class))
+                val hasBodyFatPerm = granted.contains(HealthPermission.getReadPermission(BodyFatRecord::class))
+                var rawWeightCount = 0
+                var rawBodyFatCount = 0
+
                 // 1. Weight (latest measurement of each day)
-                if (granted.contains(HealthPermission.getReadPermission(WeightRecord::class))) {
+                if (hasWeightPerm) {
                     runCatching { readAllPages(client, WeightRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        val b = bucketFor(rec.time)
-                        if (b.weightTime == null || rec.time.isAfter(b.weightTime)) {
-                            b.weightKg = (rec.weight.inKilograms * 10.0).roundToInt() / 10.0
-                            b.weightTime = rec.time
+                        val kg = (rec.weight.inKilograms * 10.0).roundToInt() / 10.0
+                        if (kg in 20.0..300.0) {
+                            rawWeightCount += 1
+                            val b = bucketFor(rec.time)
+                            if (b.weightTime == null || rec.time.isAfter(b.weightTime)) {
+                                b.weightKg = kg
+                                b.weightTime = rec.time
+                            }
                         }
                     }
                 }
 
-                // 2. Body Fat %
-                if (granted.contains(HealthPermission.getReadPermission(BodyFatRecord::class))) {
+                // 2. Body Fat % (handles both 0..100 percentage and rare 0..1 fraction writers)
+                if (hasBodyFatPerm) {
                     runCatching { readAllPages(client, BodyFatRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        val b = bucketFor(rec.time)
-                        if (b.bodyFatTime == null || rec.time.isAfter(b.bodyFatTime)) {
-                            b.bodyFatPct = (rec.percentage.value * 10.0).roundToInt() / 10.0
-                            b.bodyFatTime = rec.time
+                        val rawVal = rec.percentage.value
+                        val normalized = if (rawVal in 0.02..0.70) rawVal * 100.0 else rawVal
+                        val pct = (normalized * 10.0).roundToInt() / 10.0
+                        if (pct in 3.0..65.0) {
+                            rawBodyFatCount += 1
+                            val b = bucketFor(rec.time)
+                            if (b.bodyFatTime == null || rec.time.isAfter(b.bodyFatTime)) {
+                                b.bodyFatPct = pct
+                                b.bodyFatTime = rec.time
+                            }
                         }
                     }
                 }
@@ -305,7 +320,7 @@ class HealthConnectPlugin : Plugin() {
                 if (granted.contains(HealthPermission.getReadPermission(StepsRecord::class))) {
                     runCatching { readAllPages(client, StepsRecord::class, filter) }.getOrNull()?.forEach { rec ->
                         val b = bucketFor(rec.endTime)
-                        b.stepsTotal += rec.count
+                        b.stepsTotal += rec.count.coerceAtLeast(0L)
                     }
                 }
 
@@ -314,8 +329,8 @@ class HealthConnectPlugin : Plugin() {
                     runCatching { readAllPages(client, SleepSessionRecord::class, filter) }.getOrNull()?.forEach { rec ->
                         val b = bucketFor(rec.endTime)
                         val totalMin = Duration.between(rec.startTime, rec.endTime).toMinutes().toInt()
-                        if (totalMin > 0) {
-                            b.sleepTotalMin = (b.sleepTotalMin ?: 0) + totalMin
+                        if (totalMin in 1..1440) {
+                            b.sleepTotalMin = ((b.sleepTotalMin ?: 0) + totalMin).coerceAtMost(1440)
                         }
                         var deep = 0
                         var rem = 0
@@ -323,6 +338,7 @@ class HealthConnectPlugin : Plugin() {
                         var awake = 0
                         for (stage in rec.stages) {
                             val mins = Duration.between(stage.startTime, stage.endTime).toMinutes().toInt()
+                            if (mins <= 0) continue
                             when (stage.stage) {
                                 SleepSessionRecord.STAGE_TYPE_DEEP -> deep += mins
                                 SleepSessionRecord.STAGE_TYPE_REM -> rem += mins
@@ -331,38 +347,48 @@ class HealthConnectPlugin : Plugin() {
                                 SleepSessionRecord.STAGE_TYPE_AWAKE_IN_BED -> awake += mins
                             }
                         }
-                        if (deep > 0) b.sleepDeepMin = (b.sleepDeepMin ?: 0) + deep
-                        if (rem > 0) b.sleepRemMin = (b.sleepRemMin ?: 0) + rem
-                        if (light > 0) b.sleepLightMin = (b.sleepLightMin ?: 0) + light
-                        if (awake > 0) b.sleepAwakeMin = (b.sleepAwakeMin ?: 0) + awake
+                        if (deep > 0) b.sleepDeepMin = ((b.sleepDeepMin ?: 0) + deep).coerceAtMost(900)
+                        if (rem > 0) b.sleepRemMin = ((b.sleepRemMin ?: 0) + rem).coerceAtMost(900)
+                        if (light > 0) b.sleepLightMin = ((b.sleepLightMin ?: 0) + light).coerceAtMost(900)
+                        if (awake > 0) b.sleepAwakeMin = ((b.sleepAwakeMin ?: 0) + awake).coerceAtMost(900)
                     }
                 }
 
                 // 5. Resting Heart Rate
                 if (granted.contains(HealthPermission.getReadPermission(RestingHeartRateRecord::class))) {
                     runCatching { readAllPages(client, RestingHeartRateRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        bucketFor(rec.time).rhrSamples.add(rec.beatsPerMinute)
+                        if (rec.beatsPerMinute in 25L..180L) {
+                            bucketFor(rec.time).rhrSamples.add(rec.beatsPerMinute)
+                        }
                     }
                 }
 
                 // 6. HRV (rMSSD)
                 if (granted.contains(HealthPermission.getReadPermission(HeartRateVariabilityRmssdRecord::class))) {
                     runCatching { readAllPages(client, HeartRateVariabilityRmssdRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        bucketFor(rec.time).hrvSamples.add(rec.heartRateVariabilityMillis)
+                        if (rec.heartRateVariabilityMillis in 5.0..350.0) {
+                            bucketFor(rec.time).hrvSamples.add(rec.heartRateVariabilityMillis)
+                        }
                     }
                 }
 
                 // 7. SpO2
                 if (granted.contains(HealthPermission.getReadPermission(OxygenSaturationRecord::class))) {
                     runCatching { readAllPages(client, OxygenSaturationRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        bucketFor(rec.time).spo2Samples.add(rec.percentage.value)
+                        val raw = rec.percentage.value
+                        val norm = if (raw in 0.5..1.0) raw * 100.0 else raw
+                        if (norm in 50.0..100.0) {
+                            bucketFor(rec.time).spo2Samples.add(norm)
+                        }
                     }
                 }
 
                 // 8. Respiratory Rate
                 if (granted.contains(HealthPermission.getReadPermission(RespiratoryRateRecord::class))) {
                     runCatching { readAllPages(client, RespiratoryRateRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        bucketFor(rec.time).respSamples.add(rec.rate)
+                        if (rec.rate in 4.0..60.0) {
+                            bucketFor(rec.time).respSamples.add(rec.rate)
+                        }
                     }
                 }
 
@@ -370,15 +396,17 @@ class HealthConnectPlugin : Plugin() {
                 if (granted.contains(HealthPermission.getReadPermission(ExerciseSessionRecord::class))) {
                     runCatching { readAllPages(client, ExerciseSessionRecord::class, filter) }.getOrNull()?.forEach { rec ->
                         val b = bucketFor(rec.startTime)
-                        val durMin = Duration.between(rec.startTime, rec.endTime).toMinutes().toInt().coerceAtLeast(1)
+                        val durMin = Duration.between(rec.startTime, rec.endTime).toMinutes().toInt().coerceIn(1, 1440)
                         val mappedType = mapExerciseType(rec.exerciseType)
-                        val wObj = JSObject().apply {
-                            put("id", rec.metadata.id.ifBlank { "${b.date}-${rec.startTime.epochSecond}" })
-                            put("name", rec.title?.takeIf { it.isNotBlank() } ?: mappedType)
-                            put("type", mappedType)
-                            put("durationMinutes", durMin)
+                        if (b.workouts.size < 20) {
+                            val wObj = JSObject().apply {
+                                put("id", rec.metadata.id.ifBlank { "${b.date}-${rec.startTime.epochSecond}" })
+                                put("name", rec.title?.takeIf { it.isNotBlank() } ?: mappedType)
+                                put("type", mappedType)
+                                put("durationMinutes", durMin)
+                            }
+                            b.workouts.add(wObj)
                         }
-                        b.workouts.add(wObj)
                     }
                 }
 
@@ -388,16 +416,16 @@ class HealthConnectPlugin : Plugin() {
                         put("date", b.date)
                         b.weightKg?.let { put("weightKg", it) }
                         b.bodyFatPct?.let { put("bodyFatPct", it) }
-                        if (b.stepsTotal > 0L) put("stepsTotal", b.stepsTotal)
-                        b.sleepTotalMin?.let { put("sleepTotalMinutes", it) }
-                        b.sleepDeepMin?.let { put("sleepDeepMinutes", it) }
-                        b.sleepRemMin?.let { put("sleepRemMinutes", it) }
-                        b.sleepLightMin?.let { put("sleepLightMinutes", it) }
-                        b.sleepAwakeMin?.let { put("sleepAwakeMinutes", it) }
-                        if (b.rhrSamples.isNotEmpty()) put("restingHr", b.rhrSamples.average().roundToInt())
-                        if (b.hrvSamples.isNotEmpty()) put("hrvRmssdMs", (b.hrvSamples.average() * 10.0).roundToInt() / 10.0)
-                        if (b.spo2Samples.isNotEmpty()) put("spo2Avg", (b.spo2Samples.average() * 10.0).roundToInt() / 10.0)
-                        if (b.respSamples.isNotEmpty()) put("respirationBrpm", (b.respSamples.average() * 10.0).roundToInt() / 10.0)
+                        if (b.stepsTotal > 0L) put("stepsTotal", b.stepsTotal.coerceAtMost(200000L))
+                        b.sleepTotalMin?.let { put("sleepTotalMinutes", it.coerceIn(0, 1440)) }
+                        b.sleepDeepMin?.let { put("sleepDeepMinutes", it.coerceIn(0, 900)) }
+                        b.sleepRemMin?.let { put("sleepRemMinutes", it.coerceIn(0, 900)) }
+                        b.sleepLightMin?.let { put("sleepLightMinutes", it.coerceIn(0, 900)) }
+                        b.sleepAwakeMin?.let { put("sleepAwakeMinutes", it.coerceIn(0, 900)) }
+                        if (b.rhrSamples.isNotEmpty()) put("restingHr", b.rhrSamples.average().roundToInt().coerceIn(25, 180))
+                        if (b.hrvSamples.isNotEmpty()) put("hrvRmssdMs", ((b.hrvSamples.average() * 10.0).roundToInt() / 10.0).coerceIn(5.0, 350.0))
+                        if (b.spo2Samples.isNotEmpty()) put("spo2Avg", ((b.spo2Samples.average() * 10.0).roundToInt() / 10.0).coerceIn(50.0, 100.0))
+                        if (b.respSamples.isNotEmpty()) put("respirationBrpm", ((b.respSamples.average() * 10.0).roundToInt() / 10.0).coerceIn(4.0, 60.0))
                         if (b.workouts.isNotEmpty()) put("workouts", JSArray(b.workouts))
                     }
                     recordsArr.put(obj)
@@ -407,6 +435,10 @@ class HealthConnectPlugin : Plugin() {
                     put("records", recordsArr)
                     put("daysScanned", days)
                     put("grantedCount", granted.intersect(READ_PERMISSIONS).size)
+                    put("hasWeightPermission", hasWeightPerm)
+                    put("hasBodyFatPermission", hasBodyFatPerm)
+                    put("rawWeightCount", rawWeightCount)
+                    put("rawBodyFatCount", rawBodyFatCount)
                 }
                 call.resolve(ret)
             } catch (e: Exception) {
