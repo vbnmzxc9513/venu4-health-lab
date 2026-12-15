@@ -136,11 +136,16 @@ export async function syncFromNativeHealthConnect(days = 7): Promise<{
   }
 
   const uploaded = await ingestHealthConnectRecords(records);
+  if (uploaded.mode === 'local_device') {
+    return {
+      synced: true,
+      count: uploaded.updated,
+      message: `已同步 ${uploaded.updated} 天 Android Health Connect 紀錄至本機資料庫！`,
+    };
+  }
   return {
     synced: true,
-    count: uploaded.localDemo ? records.length : uploaded.data.updated,
-    message: uploaded.localDemo
-      ? `已從手機 Health Connect 讀取 ${records.length} 天紀錄（示範模式未上傳；連上 Worker 後將自動合併並備份至 Google Drive）`
-      : `已同步 ${uploaded.data.updated} 天 Android Health Connect 紀錄並與 Garmin 智慧合併！`,
+    count: uploaded.updated,
+    message: `已同步 ${uploaded.updated} 天 Android Health Connect 紀錄並備份至雲端！`,
   };
 }

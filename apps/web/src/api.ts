@@ -1,4 +1,5 @@
 import {
+  DEFAULT_PROFILE,
   VAULT_SCHEMA_VERSION,
   type AgentSource,
   type AiConsultReview,
@@ -30,8 +31,10 @@ import {
   computeSleepAnalytics,
   computeSportBreakdown,
   computeSrpeLoadTrack,
+  createEmptyDailyMetrics,
   generateDemoDataset,
   getTodayInTimezone,
+  mergeHealthConnectPayload,
   shiftIsoDate,
 } from '@venu4/shared';
 
@@ -143,8 +146,22 @@ export class ApiRequestError extends Error {
   }
 }
 
+export type AppDataMode = 'cloud' | 'local_device' | 'demo';
+
+export interface LocalVaultRaw {
+  profile: PhysiologyProfile;
+  records: DailyVaultRecord[];
+  healthEvents: HealthEvent[];
+  reviews: AiConsultReview[];
+  experiments: Nof1Experiment[];
+  auditLogs: AuditEntry[];
+  syncStatus?: SyncHealthStatus;
+}
+
 const LS_BASE_URL = 'venu4_api_base_url';
 const LS_ACCESS_TOKEN = 'venu4_api_access_token';
+const LS_APP_MODE = 'venu4_app_mode';
+const LS_LOCAL_VAULT = 'venu4_local_vault_v1';
 
 /**
  * Only optional non-secret API base URL may be provided at build time.
@@ -173,14 +190,128 @@ export function getServerConfig(): ServerConfig {
   }
 }
 
+export function getAppDataMode(): AppDataMode {
+  if (isExplicitDemoQuery()) return 'demo';
+  if (getServerConfig().baseUrl) return 'cloud';
+  try {
+    if (localStorage.getItem(LS_APP_MODE) === 'local_device') return 'local_device';
+  } catch {
+    // ignore
+  }
+  return 'demo';
+}
+
 export function isRemoteConfigured(): boolean {
-  return Boolean(getServerConfig().baseUrl) && !isExplicitDemoQuery();
+  return getAppDataMode() === 'cloud';
+}
+
+export function createEmptyLocalVault(): LocalVaultRaw {
+  return {
+    profile: structuredClone(DEFAULT_PROFILE),
+    records: [],
+    healthEvents: [],
+    reviews: [],
+    experiments: [],
+    auditLogs: [],
+    syncStatus: {},
+  };
+}
+
+export function loadLocalVaultRaw(): LocalVaultRaw {
+  try {
+    const raw = localStorage.getItem(LS_LOCAL_VAULT);
+    if (!raw) return createEmptyLocalVault();
+    const parsed = JSON.parse(raw) as Partial<LocalVaultRaw>;
+    return {
+      profile: { ...structuredClone(DEFAULT_PROFILE), ...(parsed.profile ?? {}) },
+      records: Array.isArray(parsed.records) ? parsed.records : [],
+      healthEvents: Array.isArray(parsed.healthEvents) ? parsed.healthEvents : [],
+      reviews: Array.isArray(parsed.reviews) ? parsed.reviews : [],
+      experiments: Array.isArray(parsed.experiments) ? parsed.experiments : [],
+      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+      syncStatus: parsed.syncStatus ?? {},
+    };
+  } catch {
+    return createEmptyLocalVault();
+  }
+}
+
+export function saveLocalVaultRaw(vault: LocalVaultRaw): void {
+  try {
+    localStorage.setItem(LS_LOCAL_VAULT, JSON.stringify(vault));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function ensureLocalRecord(records: DailyVaultRecord[], date: string): DailyVaultRecord {
+  let rec = records.find((r) => r.date === date);
+  if (!rec) {
+    rec = {
+      date,
+      garmin: createEmptyDailyMetrics(date, new Date().toISOString()),
+      sources: [],
+      workoutContexts: [],
+      behaviors: [],
+    };
+    records.push(rec);
+    records.sort((a, b) => a.date.localeCompare(b.date));
+  }
+  return rec;
+}
+
+export function enterLocalDeviceMode(): void {
+  try {
+    localStorage.removeItem(LS_BASE_URL);
+    localStorage.setItem(LS_APP_MODE, 'local_device');
+    if (!localStorage.getItem(LS_LOCAL_VAULT)) {
+      saveLocalVaultRaw(createEmptyLocalVault());
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function enterDemoMode(): void {
+  try {
+    localStorage.removeItem(LS_BASE_URL);
+    localStorage.setItem(LS_APP_MODE, 'demo');
+  } catch {
+    // ignore
+  }
+}
+
+export function exportLocalVaultJson(): string {
+  return JSON.stringify(loadLocalVaultRaw(), null, 2);
+}
+
+export function importLocalVaultJson(jsonText: string): { recordsCount: number } {
+  const parsed = JSON.parse(jsonText) as Partial<LocalVaultRaw>;
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.records)) {
+    throw new Error('備份檔案格式不正確（缺少 records 陣列）');
+  }
+  const normalized: LocalVaultRaw = {
+    profile: { ...structuredClone(DEFAULT_PROFILE), ...(parsed.profile ?? {}) },
+    records: parsed.records,
+    healthEvents: Array.isArray(parsed.healthEvents) ? parsed.healthEvents : [],
+    reviews: Array.isArray(parsed.reviews) ? parsed.reviews : [],
+    experiments: Array.isArray(parsed.experiments) ? parsed.experiments : [],
+    auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+    syncStatus: parsed.syncStatus ?? {},
+  };
+  saveLocalVaultRaw(normalized);
+  enterLocalDeviceMode();
+  return { recordsCount: normalized.records.length };
 }
 
 export function saveServerConfig(cfg: ServerConfig): void {
   try {
-    localStorage.setItem(LS_BASE_URL, cfg.baseUrl.trim().replace(/\/$/, ''));
+    const cleanUrl = cfg.baseUrl.trim().replace(/\/$/, '');
+    localStorage.setItem(LS_BASE_URL, cleanUrl);
     localStorage.setItem(LS_ACCESS_TOKEN, cfg.accessToken.trim());
+    if (cleanUrl) {
+      localStorage.setItem(LS_APP_MODE, 'cloud');
+    }
   } catch {
     // ignore storage errors
   }
@@ -190,6 +321,7 @@ export function clearServerConfig(): void {
   try {
     localStorage.removeItem(LS_BASE_URL);
     localStorage.removeItem(LS_ACCESS_TOKEN);
+    localStorage.setItem(LS_APP_MODE, 'demo');
   } catch {
     // ignore storage errors
   }
@@ -319,8 +451,12 @@ export function buildLocalBundle(
  * - When unconfigured or `?demo=1`, returns explicit local demo dataset.
  */
 export async function fetchDashboard(): Promise<DashboardBundle> {
-  if (!isRemoteConfigured()) {
+  const mode = getAppDataMode();
+  if (mode === 'demo') {
     return buildLocalBundle(generateDemoDataset(65), 'memory_demo');
+  }
+  if (mode === 'local_device') {
+    return buildLocalBundle(loadLocalVaultRaw(), 'memory_local');
   }
   const { baseUrl } = getServerConfig();
   let res: Response;
@@ -337,7 +473,7 @@ export async function fetchDashboard(): Promise<DashboardBundle> {
 
 /**
  * Honest remote write helper:
- * - Returns `{ localDemo: true }` ONLY when operating in explicit local demo mode.
+ * - Returns `{ localDemo: true }` when operating in local_device or demo mode (caller persists local_device to localStorage).
  * - Throws ApiRequestError on ANY HTTP/network failure when connected to a real server (never fakes success!).
  */
 export async function postRemote<T = unknown>(
@@ -442,8 +578,33 @@ export async function runChunkedBackfill(
   return { totalUpdated, chunksCompleted: chunks.length };
 }
 
-export async function ingestHealthConnectRecords(records: HealthConnectDailyPayload[]) {
-  return postRemote<{ saved: boolean; updated: number }>('/api/ingest/health-connect', { records });
+export async function ingestHealthConnectRecords(
+  records: HealthConnectDailyPayload[]
+): Promise<{ mode: 'cloud' | 'local_device'; updated: number }> {
+  if (isRemoteConfigured()) {
+    const res = await postRemote<{ saved: boolean; updated: number }>('/api/ingest/health-connect', {
+      records,
+    });
+    if (!res.localDemo) {
+      return { mode: 'cloud', updated: res.data.updated };
+    }
+  }
+
+  // Persist real Android Health Connect records directly to the user's on-device local vault
+  enterLocalDeviceMode();
+  const vault = loadLocalVaultRaw();
+  const nowIso = new Date().toISOString();
+  const byDate = new Map(vault.records.map((r) => [r.date, r]));
+  for (const hc of records) {
+    byDate.set(hc.date, mergeHealthConnectPayload(byDate.get(hc.date), hc, nowIso));
+  }
+  vault.records = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  vault.syncStatus = {
+    ...(vault.syncStatus ?? {}),
+    lastHealthConnectSyncAt: nowIso,
+  };
+  saveLocalVaultRaw(vault);
+  return { mode: 'local_device', updated: records.length };
 }
 
 export async function flushDriveSyncQueue() {

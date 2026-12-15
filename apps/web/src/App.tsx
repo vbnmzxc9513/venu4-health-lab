@@ -13,11 +13,14 @@ import {
 import {
   buildLocalBundle,
   clearServerConfig,
+  ensureLocalRecord,
+  enterLocalDeviceMode,
   fetchDashboard,
   flushDriveSyncQueue,
-  isRemoteConfigured,
+  getAppDataMode,
   postCheckinWithConflictHandling,
   postRemote,
+  saveLocalVaultRaw,
   type CheckinConflictPayload,
   type DashboardBundle,
 } from './api';
@@ -26,48 +29,44 @@ import { AnalyticsView, type AnalyticsSubView } from './components/AnalyticsView
 import { ConflictModal } from './components/ConflictModal';
 import { DailyQuestSheet } from './components/DailyQuestSheet';
 import { FOX_AVATAR_SRC, FoxMascot } from './components/FoxMascot';
-import { SettingsDrawer } from './components/SettingsDrawer';
+import { SettingsDrawer, type SettingsTabId } from './components/SettingsDrawer';
 import { SportsView } from './components/SportsView';
+import { isAndroidNativeRuntime, syncFromNativeHealthConnect } from './native/healthConnect';
 
 type TabId = 'today' | 'sports' | 'trends' | 'agent';
 
 const LIGHT_COPY: Record<
   ReadinessLight,
-  { headline: string; barColor: string; chipBg: string; chipFg: string; defaultEnergy: number }
+  { headline: string; shortTip: string; barColor: string; defaultEnergy: number }
 > = {
   green: {
     headline: '狀態綠燈 · 可衝強度',
+    shortTip: '適合強度跑、羽球或重訓推進',
     barColor: 'var(--success)',
-    chipBg: 'var(--success-soft)',
-    chipFg: 'var(--success-lip)',
     defaultEnergy: 88,
   },
   yellow: {
     headline: '穩步推進 · 控制負荷',
+    shortTip: '降階 20% · 輕鬆有氧或留 2 RIR',
     barColor: 'var(--warning)',
-    chipBg: 'var(--warning-soft)',
-    chipFg: 'var(--warning-lip)',
     defaultEnergy: 65,
   },
   red: {
     headline: '優先充電 · 減量恢復',
+    shortTip: '今日以睡眠、補水與伸展為主',
     barColor: 'var(--error)',
-    chipBg: 'var(--error-soft)',
-    chipFg: 'var(--error-lip)',
     defaultEnergy: 35,
   },
   calibrating: {
     headline: '小狐狸校準基線中',
+    shortTip: '持續記錄建立你的個人健康基線',
     barColor: 'var(--primary)',
-    chipBg: 'var(--secondary)',
-    chipFg: 'var(--secondary-fg)',
     defaultEnergy: 55,
   },
   partial_missing: {
     headline: '昨夜紀錄不完整',
+    shortTip: '點下方補填體感或同步手錶數據',
     barColor: 'var(--primary)',
-    chipBg: 'var(--secondary)',
-    chipFg: 'var(--secondary-fg)',
     defaultEnergy: 50,
   },
 };
@@ -76,11 +75,14 @@ export default function App() {
   const [bundle, setBundle] = useState<DashboardBundle | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>('today');
   const [trendSub, setTrendSub] = useState<AnalyticsSubView>('autonomic');
   const [questOpen, setQuestOpen] = useState(false);
   const [questInitialStep, setQuestInitialStep] = useState<'hooper' | 'srpe'>('hooper');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>('connect');
+  const [quickStartOpen, setQuickStartOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [infoSheet, setInfoSheet] = useState<{ title: string; body: string } | null>(null);
   const [conflictModal, setConflictModal] = useState<{
@@ -232,20 +234,19 @@ export default function App() {
   const refreshDemoLocal = (mutator: (draft: DashboardBundle) => void) => {
     const cloned = structuredClone(bundle);
     mutator(cloned);
-    setBundle(
-      buildLocalBundle(
-        {
-          profile: cloned.profile,
-          records: cloned.records,
-          healthEvents: cloned.healthEvents,
-          reviews: cloned.reviews,
-          experiments: cloned.experiments,
-          auditLogs: cloned.auditLogs,
-          syncStatus: cloned.syncStatus,
-        },
-        cloned.storageMode
-      )
-    );
+    const rawPayload = {
+      profile: cloned.profile,
+      records: cloned.records,
+      healthEvents: cloned.healthEvents,
+      reviews: cloned.reviews,
+      experiments: cloned.experiments,
+      auditLogs: cloned.auditLogs,
+      syncStatus: cloned.syncStatus,
+    };
+    if (getAppDataMode() === 'local_device') {
+      saveLocalVaultRaw(rawPayload);
+    }
+    setBundle(buildLocalBundle(rawPayload, cloned.storageMode));
   };
 
   const runServerOrDemo = async (
@@ -268,13 +269,31 @@ export default function App() {
   };
 
   const handleSync = async (days = 3) => {
+    const mode = getAppDataMode();
+    if (mode === 'demo') {
+      setQuickStartOpen(true);
+      return;
+    }
     setSyncing(true);
     setApiError(null);
+    setSyncNotice(null);
     try {
+      if (mode === 'local_device') {
+        if (isAndroidNativeRuntime()) {
+          const res = await syncFromNativeHealthConnect(7);
+          setSyncNotice(res.message);
+          if (res.synced) await loadInitial();
+        } else {
+          setSettingsTab('connect');
+          setSettingsOpen(true);
+        }
+        return;
+      }
       const res = await postRemote('/api/sync', { days });
       if (!res.localDemo) {
         const next = await fetchDashboard();
         hydrateUiFromBundle(next);
+        setSyncNotice('已同步最新雲端健康紀錄 ✓');
       }
     } catch (err) {
       setApiError(err instanceof Error ? err.message : '同步失敗');
@@ -305,9 +324,9 @@ export default function App() {
         return;
       }
 
-      if (res.status === 'local_demo' && latestRec) {
+      if (res.status === 'local_demo') {
         refreshDemoLocal((d) => {
-          const rec = d.records[d.records.length - 1]!;
+          const rec = ensureLocalRecord(d.records, activeMorningDate);
           const now = new Date().toISOString();
           rec.hooper = {
             morningDate: rec.date,
@@ -498,8 +517,7 @@ export default function App() {
     await runServerOrDemo(
       () => postRemote('/api/body-pulse', pulse),
       (d) => {
-        const rec = d.records.find((r) => r.date === pulse.date);
-        if (!rec) return;
+        const rec = ensureLocalRecord(d.records, pulse.date);
         rec.bodyPulse = {
           ...rec.bodyPulse,
           date: pulse.date,
@@ -541,8 +559,7 @@ export default function App() {
     }
     if (res.status === 'local_demo') {
       refreshDemoLocal((d) => {
-        const rec = d.records.find((r) => r.date === params.morningDate);
-        if (!rec) return;
+        const rec = ensureLocalRecord(d.records, params.morningDate);
         const now = new Date().toISOString();
         rec.hooper = {
           morningDate: rec.date,
@@ -659,8 +676,6 @@ export default function App() {
     setQuestOpen(true);
   };
 
-  const shortPrescription = bundle.readiness.prescription.split(/[。；]/)[0] ?? bundle.readiness.prescription;
-
   const NAV_ITEMS: Array<{ id: TabId; icon: string; label: string; badge?: number }> = [
     { id: 'today', icon: '🏠', label: '今日' },
     { id: 'sports', icon: '🏃', label: '運動', badge: pendingSrpeCount > 0 ? pendingSrpeCount : undefined },
@@ -668,7 +683,9 @@ export default function App() {
     { id: 'agent', icon: '🤖', label: 'AI 教練' },
   ];
 
-  const isDemoMode = !isRemoteConfigured();
+  const dataMode = getAppDataMode();
+  const isDemoMode = dataMode === 'demo';
+  const isEmptyLocal = dataMode === 'local_device' && bundle.records.length === 0;
 
   return (
     <div className="min-h-screen pb-24 md:pb-10">
@@ -686,11 +703,26 @@ export default function App() {
                 <h1 className="text-base sm:text-lg font-black tracking-tight truncate">
                   Venu 4 Coach
                 </h1>
-                {isDemoMode && (
-                  <span className="px-2 py-0.5 rounded-full bg-[var(--warning-soft)] text-[var(--warning-lip)] text-[10px] font-black shrink-0">
-                    示範
-                  </span>
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isDemoMode) {
+                      setQuickStartOpen(true);
+                    } else {
+                      setSettingsTab('connect');
+                      setSettingsOpen(true);
+                    }
+                  }}
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-black shrink-0 cursor-pointer ${
+                    isDemoMode
+                      ? 'bg-[var(--warning-soft)] text-[var(--warning-lip)]'
+                      : dataMode === 'cloud'
+                        ? 'bg-[var(--secondary)] text-[var(--secondary-fg)]'
+                        : 'bg-[var(--success-soft)] text-[var(--success-lip)]'
+                  }`}
+                >
+                  {isDemoMode ? '示範 ▾' : dataMode === 'cloud' ? '☁️ 雲端' : '📱 本機'}
+                </button>
               </div>
               <div className="text-xs font-bold text-[var(--muted)] tabular-nums">
                 {activeMorningDate}
@@ -709,14 +741,47 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => {
+                setSettingsTab('connect');
+                setSettingsOpen(true);
+              }}
               className="btn-3d btn-3d-ghost w-10 h-10 text-base"
-              aria-label="設定與月曆"
+              aria-label="設定與連線"
             >
               ⚙️
             </button>
           </div>
         </header>
+
+        {/* Clear 1-Tap Demo Mode Exit Banner */}
+        {isDemoMode && (
+          <div className="cartoon-card px-4 py-3 bg-[var(--warning-soft)] border-[var(--warning)] flex items-center justify-between gap-2">
+            <div className="text-xs font-black text-[var(--warning-lip)]">
+              👀 目前為示範假資料
+            </div>
+            <button
+              type="button"
+              onClick={() => setQuickStartOpen(true)}
+              className="btn-3d btn-3d-orange px-3.5 py-1.5 text-xs shrink-0"
+            >
+              開始用我的資料 →
+            </button>
+          </div>
+        )}
+
+        {/* Sync Feedback Toast */}
+        {syncNotice && (
+          <div className="cartoon-card px-4 py-2.5 bg-[var(--success-soft)] border-[var(--success)] flex items-center justify-between gap-2 text-xs font-extrabold">
+            <span className="text-[var(--success-lip)]">✓ {syncNotice}</span>
+            <button
+              type="button"
+              onClick={() => setSyncNotice(null)}
+              className="text-[var(--success-lip)] font-black cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         {/* Desktop Pill Nav */}
         <nav className="hidden md:grid grid-cols-4 gap-2">
@@ -740,7 +805,7 @@ export default function App() {
           ))}
         </nav>
 
-        {/* Critical Alerts Only (No Routine Clutter) */}
+        {/* Critical Alerts Only */}
         {apiError && (
           <div className="cartoon-card p-3 bg-[var(--error-soft)] border-[var(--error)] flex items-center justify-between gap-2 text-xs font-extrabold">
             <span className="text-[var(--error-lip)]">✕ {apiError}</span>
@@ -838,15 +903,41 @@ export default function App() {
                     />
                   </div>
 
-                  <div className="space-y-1 pt-0.5">
-                    <div className="text-lg font-black tracking-tight">{lightStyle.headline}</div>
-                    <p className="text-xs font-bold text-[var(--muted)] leading-snug">
-                      {shortPrescription}
+                  <div className="space-y-0.5 pt-0.5">
+                    <div className="text-lg font-black tracking-tight">
+                      {isEmptyLocal ? '歡迎！開始你的第一筆紀錄' : lightStyle.headline}
+                    </div>
+                    <p className="text-xs font-bold text-[var(--muted)]">
+                      {isEmptyLocal ? '先同步手機 Health Connect 或做一次體感打卡' : lightStyle.shortTip}
                     </p>
                   </div>
                 </div>
               </div>
             </section>
+
+            {/* First-time empty local vault quick sync shortcut */}
+            {isEmptyLocal && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={() => handleSync(7)}
+                  className="btn-3d btn-3d-primary py-3.5 text-sm"
+                >
+                  {isAndroidNativeRuntime() ? '📱 同步 Android Health Connect' : '🔌 設定資料連線'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsTab('connect');
+                    setSettingsOpen(true);
+                  }}
+                  className="btn-3d btn-3d-soft py-3.5 text-sm"
+                >
+                  ☁️ 連接雲端 Garmin + Drive
+                </button>
+              </div>
+            )}
 
             {/* Single Cohesive Daily Quest CTA */}
             <button
@@ -1107,6 +1198,7 @@ export default function App() {
       {/* Settings, Sync, Health Connect & Calendar Drawer (Top-Right ⚙️) */}
       <SettingsDrawer
         open={settingsOpen}
+        initialTab={settingsTab}
         onClose={() => setSettingsOpen(false)}
         bundle={bundle}
         onUpdateProfile={handleUpdateProfile}
@@ -1115,6 +1207,88 @@ export default function App() {
         onRetroSaveCheckin={handleRetroSaveCheckin}
         onMarkUnworn={handleMarkUnworn}
       />
+
+      {/* 1-Tap Quick Start Modal (Exit Demo Mode cleanly) */}
+      {quickStartOpen && (
+        <div
+          onClick={() => setQuickStartOpen(false)}
+          className="fixed inset-0 bg-slate-900/55 backdrop-blur-[2px] z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md bg-[var(--card)] border-t-[3px] sm:border-[2.5px] sm:border-b-[6px] border-[var(--ink)] rounded-t-3xl sm:rounded-3xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FoxMascot light="green" size="sm" />
+                <div>
+                  <h3 className="text-base font-black">離開示範，開始用你的資料</h3>
+                  <p className="text-xs font-bold text-[var(--muted)]">選擇你的使用方式（隨時可切換）</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuickStartOpen(false)}
+                className="btn-3d btn-3d-ghost px-3 py-1 text-xs"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                onClick={async () => {
+                  enterLocalDeviceMode();
+                  setQuickStartOpen(false);
+                  await loadInitial();
+                  if (isAndroidNativeRuntime()) {
+                    setSyncing(true);
+                    try {
+                      const res = await syncFromNativeHealthConnect(7);
+                      setSyncNotice(res.message);
+                      if (res.synced) await loadInitial();
+                    } catch (err) {
+                      setApiError(err instanceof Error ? err.message : 'Health Connect 同步失敗');
+                    } finally {
+                      setSyncing(false);
+                    }
+                  } else {
+                    setSyncNotice('已切換至本機真實模式！你的打卡與運動將保存在此裝置');
+                  }
+                }}
+                className="btn-3d btn-3d-green w-full py-3.5 px-4 text-left justify-between"
+              >
+                <div>
+                  <div className="text-sm font-black">📱 立即在本機開始（免伺服器）</div>
+                  <div className="text-[11px] font-bold opacity-90">
+                    自動建立空白個人庫，支援 Android Health Connect
+                  </div>
+                </div>
+                <span className="text-base">→</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickStartOpen(false);
+                  setSettingsTab('connect');
+                  setSettingsOpen(true);
+                }}
+                className="btn-3d btn-3d-primary w-full py-3.5 px-4 text-left justify-between"
+              >
+                <div>
+                  <div className="text-sm font-black">☁️ 連接雲端伺服器</div>
+                  <div className="text-[11px] font-bold opacity-90">
+                    串接 Cloudflare Worker、Garmin 與 Google Drive
+                  </div>
+                </div>
+                <span className="text-base">→</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 409 Conflict Merge Modal */}
       {conflictModal && (
