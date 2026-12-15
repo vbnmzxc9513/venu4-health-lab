@@ -63,10 +63,15 @@ const DEFAULT_ALLOWED_REDIRECT_HOSTS = [
   'chatgpt.com',
   'chat.openai.com',
   'platform.openai.com',
+  'claude.ai',
   'muse.meta.com',
   'meta.ai',
   'gemini.google.com',
   'aistudio.google.com',
+  'oauth-redirect.googleusercontent.com',
+  'oauth-redirect-sandbox.googleusercontent.com',
+  'oauth-redirect-test.googleusercontent.com',
+  'vertexaisearch.cloud.google.com',
   'oauth.pstmn.io',
   'localhost',
   '127.0.0.1',
@@ -386,8 +391,12 @@ export async function handleOAuthRequest(
     );
   }
 
-  // 2. RFC 8414 Authorization Server Metadata
-  if (request.method === 'GET' && path === '/.well-known/oauth-authorization-server') {
+  // 2. RFC 8414 Authorization Server Metadata (+ OIDC discovery alias for Gemini MCP)
+  if (
+    request.method === 'GET' &&
+    (path === '/.well-known/oauth-authorization-server' ||
+      path === '/.well-known/openid-configuration')
+  ) {
     return json(
       {
         issuer: origin,
