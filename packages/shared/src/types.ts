@@ -177,6 +177,10 @@ export interface DailyGarminMetrics {
     restMinutes: number | null;
   };
   bodyBattery: {
+    /** Most recent / end-of-day Body Battery level (0-100) */
+    current?: number | null;
+    /** ISO timestamp of the latest Body Battery reading if available */
+    currentAt?: string | null;
     wake: number | null;
     high: number | null;
     low: number | null;

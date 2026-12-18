@@ -103,6 +103,7 @@ export interface GarminDiagnoseReport {
     restingHr: number | null;
     sleepTotalMinutes: number | null;
     midSleepMinFromMidnight: number | null;
+    bodyBatteryCurrent?: number | null;
     bodyBatteryWake: number | null;
     bodyBatteryCharged: number | null;
     stressAvg: number | null;

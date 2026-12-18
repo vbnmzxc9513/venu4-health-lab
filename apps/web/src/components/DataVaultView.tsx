@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatPaceMinSec } from '@venu4/shared';
 import type { DashboardBundle } from '../api';
 
@@ -8,6 +8,15 @@ interface Props {
 }
 
 const WEEKDAY_ZH = ['日', '一', '二', '三', '四', '五', '六'] as const;
+
+function formatLocalTimeShort(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const hh = d.getHours().toString().padStart(2, '0');
+  const mm = d.getMinutes().toString().padStart(2, '0');
+  return `${hh}:${mm}`;
+}
 
 function formatClockFromMidnight(minFromMidnight: number | null | undefined): string {
   if (minFromMidnight === null || minFromMidnight === undefined || !Number.isFinite(minFromMidnight)) {
@@ -68,11 +77,15 @@ function getHrvBadge(
 export function DataVaultView({ bundle, onOpenSettings }: Props) {
   const records = bundle.records;
   const [selectedIdx, setSelectedIdx] = useState(() => Math.max(0, records.length - 1));
+  const prevLenRef = useRef(records.length);
 
   useEffect(() => {
+    const prevLen = prevLenRef.current;
+    prevLenRef.current = records.length;
     setSelectedIdx((prev) => {
       if (records.length === 0) return 0;
-      if (prev >= records.length) return records.length - 1;
+      const wasAtLatest = prevLen === 0 || prev >= prevLen - 1;
+      if (wasAtLatest || prev >= records.length) return records.length - 1;
       return prev;
     });
   }, [records.length]);
@@ -129,12 +142,20 @@ export function DataVaultView({ bundle, onOpenSettings }: Props) {
       : 75;
   const activePct = 100 - bmrPct;
 
-  // 3. Body Battery span
+  // 3. Body Battery span + live current level
+  const bbCurrent = g.bodyBattery.current ?? null;
+  const bbCurrentTime = formatLocalTimeShort(g.bodyBattery.currentAt);
+  const bbWake = g.bodyBattery.wake;
   const bbLow = g.bodyBattery.low;
   const bbHigh = g.bodyBattery.high ?? g.bodyBattery.wake;
-  const bbWake = g.bodyBattery.wake;
-  const bbRangeStart = bbLow !== null ? Math.max(0, Math.min(100, bbLow)) : 20;
-  const bbRangeEnd = bbHigh !== null ? Math.max(bbRangeStart + 6, Math.min(100, bbHigh)) : 80;
+  const effectiveLow =
+    bbLow !== null && bbCurrent !== null ? Math.min(bbLow, bbCurrent) : bbLow ?? bbCurrent;
+  const effectiveHigh =
+    bbHigh !== null && bbCurrent !== null ? Math.max(bbHigh, bbCurrent) : bbHigh ?? bbCurrent;
+  const bbRangeStart = effectiveLow !== null ? Math.max(0, Math.min(100, effectiveLow)) : 20;
+  const bbRangeEnd =
+    effectiveHigh !== null ? Math.max(bbRangeStart + 6, Math.min(100, effectiveHigh)) : 80;
+  const bbCurrentPct = bbCurrent !== null ? Math.max(3, Math.min(97, bbCurrent)) : null;
 
   // 4. Stress & Rest
   const stressInfo = getStressLabel(g.stress.avg);
@@ -414,17 +435,29 @@ export function DataVaultView({ bundle, onOpenSettings }: Props) {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
         {/* Body Battery Card */}
         <section className="cartoon-card p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-black">🔋 身體電量</h3>
-            <span className="px-2.5 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] text-xs font-black tabular-nums">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-black">🔋 身體電量</h3>
+              <div className="flex items-baseline gap-1.5 mt-0.5">
+                <span className="text-2xl font-black tabular-nums leading-none">
+                  {bbCurrent !== null ? `${bbCurrent}%` : bbWake !== null ? `${bbWake}%` : '—'}
+                </span>
+                <span className="text-[11px] font-extrabold text-[var(--muted)]">
+                  {bbCurrent !== null
+                    ? `${isLatest ? '目前' : '當日收尾'}${bbCurrentTime ? ` · ${bbCurrentTime}` : ''}`
+                    : '起床電量'}
+                </span>
+              </div>
+            </div>
+            <span className="px-2.5 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] text-xs font-black tabular-nums shrink-0">
               起床 {bbWake !== null ? `${bbWake}%` : '—'}
             </span>
           </div>
 
-          {/* Visual 0..100 Range Gauge */}
+          {/* Visual 0..100 Range Gauge with Live Position Dot */}
           <div className="space-y-1.5 pt-1">
-            <div className="relative w-full h-4 rounded-full bg-[var(--bg)] border-2 border-[var(--border)] overflow-hidden">
-              {bbLow !== null && bbHigh !== null && (
+            <div className="relative w-full h-4 rounded-full bg-[var(--bg)] border-2 border-[var(--border)]">
+              {effectiveLow !== null && effectiveHigh !== null && (
                 <div
                   className="absolute top-0 bottom-0 rounded-full"
                   style={{
@@ -432,6 +465,13 @@ export function DataVaultView({ bundle, onOpenSettings }: Props) {
                     width: `${Math.max(8, bbRangeEnd - bbRangeStart)}%`,
                     background: 'linear-gradient(90deg, var(--warning), var(--success))',
                   }}
+                />
+              )}
+              {bbCurrentPct !== null && (
+                <div
+                  className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-white border-2 border-[var(--ink)] shadow-sm"
+                  style={{ left: `${bbCurrentPct}%` }}
+                  title={`目前電量 ${bbCurrent}%`}
                 />
               )}
             </div>

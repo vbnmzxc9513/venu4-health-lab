@@ -29,6 +29,7 @@ export interface GarminDiagnoseReport {
     restingHr: number | null;
     sleepTotalMinutes: number | null;
     midSleepMinFromMidnight: number | null;
+    bodyBatteryCurrent?: number | null;
     bodyBatteryWake: number | null;
     bodyBatteryCharged: number | null;
     stressAvg: number | null;
@@ -157,6 +158,70 @@ function secondsToNullableMinutes(val: unknown): number | null {
   const s = asNullableNumber(val);
   if (s === null || s < 0) return null;
   return Math.round(s / 60);
+}
+
+export interface BodyBatterySeriesStats {
+  latestVal: number | null;
+  latestTsMs: number | null;
+  maxVal: number | null;
+  minVal: number | null;
+}
+
+/**
+ * Extracts latest, min, and max Body Battery values from Garmin's daily
+ * `bodyBatteryValuesArray` (typically `Array<[epochMs, level | null]>`).
+ */
+export function extractBodyBatterySeriesStats(
+  bbDay: Record<string, unknown> | null | undefined
+): BodyBatterySeriesStats {
+  const empty: BodyBatterySeriesStats = {
+    latestVal: null,
+    latestTsMs: null,
+    maxVal: null,
+    minVal: null,
+  };
+  if (!bbDay) return empty;
+  const rawArr = bbDay.bodyBatteryValuesArray;
+  if (!Array.isArray(rawArr) || rawArr.length === 0) return empty;
+
+  let latestVal: number | null = null;
+  let latestTsMs: number | null = null;
+  let maxVal: number | null = null;
+  let minVal: number | null = null;
+
+  for (const entry of rawArr) {
+    let rawTs: unknown = null;
+    let rawLevel: unknown = null;
+
+    if (Array.isArray(entry)) {
+      rawTs = entry[0];
+      rawLevel = entry[1];
+    } else if (entry && typeof entry === 'object') {
+      const obj = entry as Record<string, unknown>;
+      rawTs = obj.timestampGMT ?? obj.timestampLocal ?? obj.timestamp ?? null;
+      rawLevel = obj.bodyBatteryLevel ?? obj.value ?? obj.level ?? null;
+    }
+
+    const levelNum = asNullableNumber(rawLevel);
+    if (levelNum === null || levelNum < 0 || levelNum > 100) continue;
+    const rounded = Math.round(levelNum);
+
+    if (maxVal === null || rounded > maxVal) maxVal = rounded;
+    if (minVal === null || rounded < minVal) minVal = rounded;
+
+    const tsNum = asNullableNumber(rawTs);
+    if (tsNum !== null && tsNum > 1e8) {
+      const tsMs = tsNum < 1e11 ? Math.round(tsNum * 1000) : Math.round(tsNum);
+      if (latestTsMs === null || tsMs >= latestTsMs) {
+        latestTsMs = tsMs;
+        latestVal = rounded;
+      }
+    } else if (latestTsMs === null) {
+      latestVal = rounded;
+    }
+  }
+
+  return { latestVal, latestTsMs, maxVal, minVal };
 }
 
 export class GarminPersonalApiClient {
@@ -412,6 +477,7 @@ export class GarminPersonalApiClient {
             restingHr: day.restingHr,
             sleepTotalMinutes: day.sleep.totalMinutes,
             midSleepMinFromMidnight: day.sleep.midSleepMinFromMidnight,
+            bodyBatteryCurrent: day.bodyBattery.current ?? null,
             bodyBatteryWake: day.bodyBattery.wake,
             bodyBatteryCharged: day.bodyBattery.charged,
             stressAvg: day.stress.avg,
@@ -771,28 +837,46 @@ export class GarminPersonalApiClient {
             const bodyFatPct = weightDay?.bodyFatPct ?? null;
             const bodyComposition = weightDay?.bodyComposition;
 
-            const bbWake =
+            const bbSeries = extractBodyBatterySeriesStats(bbDay);
+            const bbCurrentRaw =
+              asNullableNumber(summaryResp?.bodyBatteryMostRecentValue) ??
+              asNullableNumber(bbDay?.mostRecentValue) ??
+              bbSeries.latestVal ??
+              null;
+            const bbCurrent = bbCurrentRaw !== null ? Math.round(bbCurrentRaw) : null;
+            const bbCurrentAt =
+              bbSeries.latestTsMs !== null
+                ? new Date(bbSeries.latestTsMs).toISOString()
+                : null;
+            const bbWakeRaw =
               asNullableNumber(summaryResp?.bodyBatteryAtWakeTime) ??
               asNullableNumber(bbDay?.bodyBatteryAtWakeTime) ??
               asNullableNumber(dto.bodyBatteryAtWake) ??
               null;
-            const bbHigh =
+            const bbWake = bbWakeRaw !== null ? Math.round(bbWakeRaw) : null;
+            const bbHighRaw =
               asNullableNumber(summaryResp?.bodyBatteryHighestValue) ??
               asNullableNumber(bbDay?.highestValue) ??
+              bbSeries.maxVal ??
               null;
-            const bbLow =
+            const bbHigh = bbHighRaw !== null ? Math.round(bbHighRaw) : null;
+            const bbLowRaw =
               asNullableNumber(summaryResp?.bodyBatteryLowestValue) ??
               asNullableNumber(bbDay?.lowestValue) ??
+              bbSeries.minVal ??
               null;
-            const bbCharged =
+            const bbLow = bbLowRaw !== null ? Math.round(bbLowRaw) : null;
+            const bbChargedRaw =
               asNullableNumber(bbDay?.charged) ??
               asNullableNumber(summaryResp?.bodyBatteryChargedValue) ??
               asNullableNumber(dto.bodyBatteryChange) ??
               null;
-            const bbDrained =
+            const bbCharged = bbChargedRaw !== null ? Math.round(bbChargedRaw) : null;
+            const bbDrainedRaw =
               asNullableNumber(bbDay?.drained) ??
               asNullableNumber(summaryResp?.bodyBatteryDrainedValue) ??
               null;
+            const bbDrained = bbDrainedRaw !== null ? Math.round(bbDrainedRaw) : null;
 
             const skinTemp =
               asNullableNumber(dto.avgSkinTempDeviationC) ??
@@ -870,6 +954,8 @@ export class GarminPersonalApiClient {
                   secondsToNullableMinutes(stressResp?.restStressDuration),
               },
               bodyBattery: {
+                current: bbCurrent,
+                currentAt: bbCurrentAt,
                 wake: bbWake,
                 high: bbHigh,
                 low: bbLow,

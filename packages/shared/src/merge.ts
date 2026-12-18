@@ -85,6 +85,8 @@ export function createEmptyDailyMetrics(date: string, syncedAt = ''): DailyGarmi
       restMinutes: null,
     },
     bodyBattery: {
+      current: null,
+      currentAt: null,
       wake: null,
       high: null,
       low: null,
@@ -228,6 +230,8 @@ export function mergeGarminMetrics(
       restMinutes: preferNonNull(incoming.stress.restMinutes, existing.stress.restMinutes),
     },
     bodyBattery: {
+      current: preferNonNull(incoming.bodyBattery.current, existing.bodyBattery.current),
+      currentAt: preferNonNull(incoming.bodyBattery.currentAt, existing.bodyBattery.currentAt),
       wake: preferNonNull(incoming.bodyBattery.wake, existing.bodyBattery.wake),
       high: preferNonNull(incoming.bodyBattery.high, existing.bodyBattery.high),
       low: preferNonNull(incoming.bodyBattery.low, existing.bodyBattery.low),

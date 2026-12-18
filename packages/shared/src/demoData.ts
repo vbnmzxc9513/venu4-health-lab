@@ -277,13 +277,20 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
           highMinutes: hadOvertime ? 48 : 22,
           restMinutes: 485,
         },
-        bodyBattery: {
-          wake: isMissingNight ? null : Math.min(98, Math.max(40, Math.round(78 - (hadAlcohol ? 20 : 0) - (hadOvertime ? 8 : 0)))),
-          high: isMissingNight ? null : 82,
-          low: 24,
-          charged: isMissingNight ? null : Math.max(20, Math.round(56 - (hadAlcohol ? 20 : 0))),
-          drained: 52,
-        },
+        bodyBattery: (() => {
+          const wake = isMissingNight ? null : Math.min(98, Math.max(40, Math.round(78 - (hadAlcohol ? 20 : 0) - (hadOvertime ? 8 : 0))));
+          const drained = 52;
+          const current = wake !== null ? Math.max(15, wake - Math.round(drained * 0.72)) : 38;
+          return {
+            current,
+            currentAt: null,
+            wake,
+            high: isMissingNight ? null : Math.max(82, wake ?? 82),
+            low: Math.min(24, current),
+            charged: isMissingNight ? null : Math.max(20, Math.round(56 - (hadAlcohol ? 20 : 0))),
+            drained,
+          };
+        })(),
         respirationNightBrpm: isMissingNight ? null : Math.round((14.2 + (r - 0.5) * 0.8) * 10) / 10,
         spo2NightAvg: isMissingNight ? null : 97,
         steps: {

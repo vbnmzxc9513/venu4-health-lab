@@ -600,4 +600,97 @@ describe('v0.4.0 Architecture Hardening: Failure Injection, Multi-Source Merge, 
       globalThis.fetch = origFetch;
     }
   });
+
+  it('v0.13.1: extracts live bodyBattery.current + timestamp and updates across intraday syncs', async () => {
+    const { extractBodyBatterySeriesStats, GarminPersonalApiClient } = await import('../src/garmin.js');
+    const stats = extractBodyBatterySeriesStats({
+      bodyBatteryValuesArray: [
+        [1797552000000, 94],
+        [1797573600000, 68],
+        [1797595200000, 46],
+        [1797595380000, null],
+      ],
+    });
+    expect(stats.latestVal).toBe(46);
+    expect(stats.latestTsMs).toBe(1797595200000);
+    expect(stats.maxVal).toBe(94);
+    expect(stats.minVal).toBe(46);
+
+    const origFetch = globalThis.fetch;
+    let phase = 1;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/personal-api-key/token')) {
+        return new Response(JSON.stringify({ access_token: 'mock-bearer' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/usersummary-service/usersummary/daily')) {
+        return new Response(
+          JSON.stringify({
+            bodyBatteryAtWakeTime: 94,
+            bodyBatteryHighestValue: 95,
+            bodyBatteryLowestValue: 25,
+            bodyBatteryChargedValue: 73,
+            bodyBatteryDrainedValue: phase === 1 ? 30 : 52,
+            bodyBatteryMostRecentValue: phase === 1 ? 68 : 44,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/wellness-service/wellness/bodyBattery/reports/daily')) {
+        return new Response(
+          JSON.stringify([
+            {
+              date: '2026-12-18',
+              charged: 73,
+              drained: phase === 1 ? 30 : 52,
+              bodyBatteryValuesArray:
+                phase === 1
+                  ? [
+                      [1797552000000, 94],
+                      [1797573600000, 68],
+                    ]
+                  : [
+                      [1797552000000, 94],
+                      [1797573600000, 68],
+                      [1797595200000, 44],
+                    ],
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const client = new GarminPersonalApiClient('test-key', 'https://garmin.mock', undefined, {
+        retryBaseDelayMs: 0,
+      });
+      const svc = new VaultService(new InMemoryVaultRepository());
+
+      const morning = await client.fetchRangeDetailed('2026-12-18', '2026-12-18');
+      await svc.upsertGarminMetrics(morning.metrics);
+      const b1 = await svc.computeDashboardBundle();
+      expect(b1.records[0]!.garmin.bodyBattery.wake).toBe(94);
+      expect(b1.records[0]!.garmin.bodyBattery.current).toBe(68);
+      expect(b1.records[0]!.garmin.bodyBattery.currentAt).toBe(new Date(1797573600000).toISOString());
+
+      phase = 2;
+      const evening = await client.fetchRangeDetailed('2026-12-18', '2026-12-18');
+      await svc.upsertGarminMetrics(evening.metrics);
+      const b2 = await svc.computeDashboardBundle();
+      expect(b2.records[0]!.garmin.bodyBattery.wake).toBe(94);
+      expect(b2.records[0]!.garmin.bodyBattery.current).toBe(44);
+      expect(b2.records[0]!.garmin.bodyBattery.drained).toBe(52);
+      expect(b2.records[0]!.garmin.bodyBattery.currentAt).toBe(new Date(1797595200000).toISOString());
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

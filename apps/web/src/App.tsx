@@ -878,11 +878,13 @@ export default function App() {
 
   const validLatest = latestRec ? isEffectiveValidNight(latestRec) : false;
   const lightStyle = LIGHT_COPY[bundle.readiness.light];
+  const currentBb = latestRec?.garmin.bodyBattery.current ?? null;
+  const wakeBb = latestRec?.garmin.bodyBattery.wake ?? null;
   const energyPct = Math.max(
-    12,
+    5,
     Math.min(
       100,
-      latestRec?.garmin.bodyBattery.wake ?? lightStyle.defaultEnergy
+      Math.round(currentBb ?? wakeBb ?? lightStyle.defaultEnergy)
     )
   );
 
@@ -1106,7 +1108,7 @@ export default function App() {
                 <div className="flex-1 w-full space-y-3 text-center sm:text-left">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-black tracking-wider text-[var(--muted)]">
-                      今日體力值
+                      {currentBb !== null ? '目前身體電量' : '今日體力值'}
                     </span>
                     <button
                       type="button"
@@ -1129,7 +1131,7 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="flex items-baseline justify-center sm:justify-start gap-2">
+                  <div className="flex items-baseline justify-center sm:justify-start gap-2 flex-wrap">
                     <span
                       className="text-4xl font-black tracking-tight tabular-nums"
                       style={{ color: lightStyle.barColor }}
@@ -1137,6 +1139,11 @@ export default function App() {
                       {energyPct}%
                     </span>
                     <span className="text-sm font-black">⚡</span>
+                    {currentBb !== null && wakeBb !== null && (
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] text-[11px] font-black tabular-nums">
+                        起床 {wakeBb}%
+                      </span>
+                    )}
                   </div>
 
                   <div className="energy-track">
