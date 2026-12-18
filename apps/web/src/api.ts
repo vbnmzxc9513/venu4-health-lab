@@ -168,6 +168,7 @@ const LS_REFRESH_TOKEN = 'venu4_api_refresh_token';
 const LS_USER_EMAIL = 'venu4_user_email';
 const LS_APP_MODE = 'venu4_app_mode';
 const LS_LOCAL_VAULT = 'venu4_local_vault_v1';
+const LS_TOKENS_UPDATED_AT = 'venu4_tokens_updated_at_ms';
 
 /**
  * Only optional non-secret API base URL may be provided at build time.
@@ -319,12 +320,61 @@ export function importLocalVaultJson(jsonText: string): { recordsCount: number }
   return { recordsCount: normalized.records.length };
 }
 
+type CredentialsListener = (cfg: ServerConfig | null) => void;
+const credListeners = new Set<CredentialsListener>();
+
+export function onServerCredentialsChanged(cb: CredentialsListener): () => void {
+  credListeners.add(cb);
+  return () => {
+    credListeners.delete(cb);
+  };
+}
+
+function notifyCredentialsChanged(cfg: ServerConfig | null): void {
+  for (const cb of credListeners) {
+    try {
+      cb(cfg);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function getTokensUpdatedAtMs(): number {
+  try {
+    return Number(localStorage.getItem(LS_TOKENS_UPDATED_AT) ?? '0') || 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function adoptRotatedServerTokens(
+  accessToken: string,
+  refreshToken: string | undefined,
+  updatedAtMs: number
+): boolean {
+  const cleanAccess = accessToken.trim();
+  if (!cleanAccess) return false;
+  if (updatedAtMs <= getTokensUpdatedAtMs()) return false;
+  try {
+    localStorage.setItem(LS_ACCESS_TOKEN, cleanAccess);
+    if (refreshToken && refreshToken.trim()) {
+      localStorage.setItem(LS_REFRESH_TOKEN, refreshToken.trim());
+    }
+    localStorage.setItem(LS_TOKENS_UPDATED_AT, String(updatedAtMs));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function saveServerConfig(cfg: ServerConfig): void {
   try {
     const cleanUrl = cfg.baseUrl.trim().replace(/\/$/, '');
     const cleanToken = cfg.accessToken.trim();
     localStorage.setItem(LS_BASE_URL, cleanUrl);
     localStorage.setItem(LS_ACCESS_TOKEN, cleanToken);
+    localStorage.setItem(LS_TOKENS_UPDATED_AT, String(Date.now()));
     if (cfg.refreshToken) {
       localStorage.setItem(LS_REFRESH_TOKEN, cfg.refreshToken.trim());
     } else if (cfg.refreshToken === '') {
@@ -338,6 +388,7 @@ export function saveServerConfig(cfg: ServerConfig): void {
     if (cleanUrl && cleanToken) {
       localStorage.setItem(LS_APP_MODE, 'cloud');
     }
+    notifyCredentialsChanged(getServerConfig());
   } catch {
     // ignore storage errors
   }
@@ -349,7 +400,9 @@ export function clearServerConfig(): void {
     localStorage.removeItem(LS_ACCESS_TOKEN);
     localStorage.removeItem(LS_REFRESH_TOKEN);
     localStorage.removeItem(LS_USER_EMAIL);
+    localStorage.removeItem(LS_TOKENS_UPDATED_AT);
     localStorage.setItem(LS_APP_MODE, 'demo');
+    notifyCredentialsChanged(null);
   } catch {
     // ignore storage errors
   }

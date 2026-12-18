@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   estimateAutoWorkoutSrpe,
   getTodayInTimezone,
@@ -20,6 +20,7 @@ import {
   fetchDashboard,
   flushDriveSyncQueue,
   getAppDataMode,
+  onServerCredentialsChanged,
   postCheckinWithConflictHandling,
   postRemote,
   saveLocalVaultRaw,
@@ -39,7 +40,31 @@ import {
   resolveGoogleAuthBaseUrl,
   startGoogleSignIn,
 } from './native/googleAuth';
-import { isAndroidNativeRuntime, syncFromNativeHealthConnect } from './native/healthConnect';
+import {
+  adoptRotatedBackgroundTokensIfNewer,
+  isAndroidNativeRuntime,
+  syncFromNativeHealthConnect,
+  syncNativeBackgroundCredentials,
+} from './native/healthConnect';
+
+const LS_LAST_AUTO_SYNC_MS = 'venu4_last_auto_sync_ms';
+const AUTO_SYNC_COOLDOWN_MS = 15 * 60 * 1000;
+
+function getLastAutoSyncMs(): number {
+  try {
+    return Number(localStorage.getItem(LS_LAST_AUTO_SYNC_MS) ?? '0') || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function markAutoSyncCompleted(): void {
+  try {
+    localStorage.setItem(LS_LAST_AUTO_SYNC_MS, String(Date.now()));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 type TabId = 'today' | 'data' | 'sports' | 'trends' | 'agent';
 
@@ -233,9 +258,82 @@ export default function App() {
     }
   };
 
+  const autoSyncInFlightRef = useRef(false);
+
+  const runAutoSyncIfStale = async () => {
+    const mode = getAppDataMode();
+    if (mode === 'demo' || autoSyncInFlightRef.current) return;
+    if (Date.now() - getLastAutoSyncMs() < AUTO_SYNC_COOLDOWN_MS) return;
+
+    autoSyncInFlightRef.current = true;
+    setSyncing(true);
+    try {
+      if (mode === 'local_device') {
+        if (isAndroidNativeRuntime()) {
+          const res = await syncFromNativeHealthConnect(30, { silentIfUnauthorized: true });
+          markAutoSyncCompleted();
+          if (res.synced && res.count > 0) {
+            await loadInitial();
+            setSyncNotice(`已自動同步 Health Connect ✓`);
+          }
+        }
+        return;
+      }
+
+      const res = await postRemote('/api/sync', { days: 2 });
+      let hcSuffix = '';
+      if (isAndroidNativeRuntime()) {
+        try {
+          const hcRes = await syncFromNativeHealthConnect(30, { silentIfUnauthorized: true });
+          if (hcRes.synced && hcRes.count > 0) {
+            hcSuffix =
+              hcRes.bodyFatDays > 0
+                ? ` ＋ Health Connect（體脂 ${hcRes.latestBodyFatPct}%）`
+                : ' ＋ Health Connect';
+          }
+        } catch {
+          // keep Garmin auto-sync smooth
+        }
+      }
+      markAutoSyncCompleted();
+      if (!res.localDemo) {
+        const next = await fetchDashboard();
+        hydrateUiFromBundle(next);
+        setSyncNotice(`已自動同步 Garmin${hcSuffix} ✓`);
+      }
+    } catch {
+      // Silent fail on background/resume auto-sync so offline browsing stays clean
+    } finally {
+      autoSyncInFlightRef.current = false;
+      setSyncing(false);
+    }
+  };
+
   useEffect(() => {
-    loadInitial();
-    const cleanup = registerGoogleAuthCallbackListener((res) => {
+    let active = true;
+    const unsubCreds = onServerCredentialsChanged((cfg) => {
+      void syncNativeBackgroundCredentials(cfg);
+    });
+
+    void (async () => {
+      await adoptRotatedBackgroundTokensIfNewer();
+      if (!active) return;
+      await loadInitial();
+      if (!active) return;
+      void runAutoSyncIfStale();
+    })();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void (async () => {
+          await adoptRotatedBackgroundTokensIfNewer();
+          await runAutoSyncIfStale();
+        })();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    const cleanupAuth = registerGoogleAuthCallbackListener((res) => {
       if (res.error) {
         setApiError(res.error);
         return;
@@ -248,7 +346,13 @@ export default function App() {
       );
       void loadInitial();
     });
-    return cleanup;
+
+    return () => {
+      active = false;
+      unsubCreds();
+      document.removeEventListener('visibilitychange', onVisibility);
+      cleanupAuth();
+    };
   }, []);
 
   const hasCloudBaseUrl = Boolean(resolveGoogleAuthBaseUrl());
@@ -369,6 +473,7 @@ export default function App() {
       if (mode === 'local_device') {
         if (isAndroidNativeRuntime()) {
           const res = await syncFromNativeHealthConnect(30);
+          markAutoSyncCompleted();
           setSyncNotice(res.message);
           if (res.synced) await loadInitial();
         } else {
@@ -396,6 +501,7 @@ export default function App() {
         }
       }
 
+      markAutoSyncCompleted();
       if (!res.localDemo) {
         const next = await fetchDashboard();
         hydrateUiFromBundle(next);

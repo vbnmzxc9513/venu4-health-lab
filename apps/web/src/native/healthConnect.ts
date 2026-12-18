@@ -1,6 +1,11 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import type { HealthConnectDailyPayload } from '@venu4/shared';
-import { ingestHealthConnectRecords } from '../api';
+import {
+  adoptRotatedServerTokens,
+  getServerConfig,
+  ingestHealthConnectRecords,
+  type ServerConfig,
+} from '../api';
 
 export interface HealthConnectAvailabilityResult {
   isAndroidNative: boolean;
@@ -9,6 +14,11 @@ export interface HealthConnectAvailabilityResult {
   grantedCount: number;
   totalCount: number;
   allGranted: boolean;
+  backgroundSupported: boolean;
+  backgroundGranted: boolean;
+  backgroundSyncEnabled: boolean;
+  lastBgSyncAt?: string;
+  lastBgSyncMessage?: string;
   statusMessage: string;
 }
 
@@ -20,13 +30,41 @@ interface NativeHealthConnectPlugin {
     totalCount: number;
     allGranted?: boolean;
     grantedPermissions?: string[];
+    backgroundSupported?: boolean;
+    backgroundGranted?: boolean;
+    backgroundSyncEnabled?: boolean;
+    lastBgSyncAt?: string;
+    lastBgSyncMessage?: string;
   }>;
   requestPermissions(): Promise<{
     granted: boolean;
     allGranted: boolean;
     grantedCount: number;
     totalCount: number;
+    backgroundGranted?: boolean;
     grantedPermissions: string[];
+  }>;
+  requestBackgroundPermission(): Promise<{
+    granted: boolean;
+    backgroundGranted: boolean;
+    supported?: boolean;
+  }>;
+  configureBackgroundSync(opts: {
+    enabled: boolean;
+    baseUrl?: string;
+    accessToken?: string;
+    refreshToken?: string;
+  }): Promise<{
+    enabled: boolean;
+    intervalHours: number;
+  }>;
+  getBackgroundSyncState(): Promise<{
+    enabled: boolean;
+    lastBgSyncAt?: string;
+    lastBgSyncMessage?: string;
+    accessToken?: string;
+    refreshToken?: string;
+    tokensUpdatedAtMs?: number;
   }>;
   openHealthConnectSettings(): Promise<{ opened: boolean }>;
   readDailySummary(opts: { days: number }): Promise<{
@@ -55,25 +93,39 @@ export async function checkNativeHealthConnectAvailability(): Promise<HealthConn
       grantedCount: 0,
       totalCount: 9,
       allGranted: false,
+      backgroundSupported: false,
+      backgroundGranted: false,
+      backgroundSyncEnabled: false,
       statusMessage:
         '目前為網頁模式；安裝 Android APK 後即可直接讀取手機端 Android Health Connect（支援體重計、體脂、步數、睡眠與第三方運動）。',
     };
   }
+
   try {
     const res = await NativeHealthConnect.checkAvailability();
-    const statusMessage =
-      res.availability === 'available'
-        ? `Android Health Connect 原生外掛已就緒（已授權 ${res.grantedCount}/${res.totalCount} 項唯讀權限）`
-        : res.availability === 'provider_update_required'
-          ? '請先從 Google Play 更新或啟用 Android Health Connect 服務'
-          : '此 Android 裝置不支援 Health Connect';
+    const allGranted = Boolean(res.allGranted || (res.grantedCount >= res.totalCount && res.totalCount > 0));
+    const statusMessage = !res.available
+      ? res.availability === 'provider_update_required'
+        ? '請先至 Google Play 更新「Health Connect」系統元件'
+        : '此裝置目前不支援或尚未啟用 Android Health Connect'
+      : allGranted
+        ? `已授權全部 ${res.grantedCount}/${res.totalCount} 項 Health Connect 唯讀權限`
+        : res.grantedCount > 0
+          ? `已授權 ${res.grantedCount}/${res.totalCount} 項權限（可補授權其餘項目）`
+          : 'Android Health Connect 已就緒，點擊下方按鈕即可授權讀取';
+
     return {
       isAndroidNative: true,
-      available: Boolean(res.available),
+      available: res.available,
       availability: res.availability,
-      grantedCount: res.grantedCount ?? 0,
-      totalCount: res.totalCount ?? 9,
-      allGranted: Boolean(res.allGranted),
+      grantedCount: res.grantedCount,
+      totalCount: res.totalCount,
+      allGranted,
+      backgroundSupported: Boolean(res.backgroundSupported),
+      backgroundGranted: Boolean(res.backgroundGranted),
+      backgroundSyncEnabled: Boolean(res.backgroundSyncEnabled),
+      lastBgSyncAt: res.lastBgSyncAt,
+      lastBgSyncMessage: res.lastBgSyncMessage,
       statusMessage,
     };
   } catch (err) {
@@ -84,6 +136,9 @@ export async function checkNativeHealthConnectAvailability(): Promise<HealthConn
       grantedCount: 0,
       totalCount: 9,
       allGranted: false,
+      backgroundSupported: false,
+      backgroundGranted: false,
+      backgroundSyncEnabled: false,
       statusMessage: err instanceof Error ? err.message : '無法偵測 Health Connect 狀態',
     };
   }
@@ -91,6 +146,89 @@ export async function checkNativeHealthConnectAvailability(): Promise<HealthConn
 
 export async function requestNativeHealthConnectPermissions() {
   return NativeHealthConnect.requestPermissions();
+}
+
+export async function requestNativeBackgroundHealthPermission() {
+  if (!isAndroidNativeRuntime()) {
+    return { granted: false, backgroundGranted: false, supported: false };
+  }
+  return NativeHealthConnect.requestBackgroundPermission();
+}
+
+export async function configureNativeBackgroundSync(
+  enabled: boolean,
+  cfgOverride?: ServerConfig | null
+): Promise<{ enabled: boolean; intervalHours: number; message: string }> {
+  if (!isAndroidNativeRuntime()) {
+    return { enabled: false, intervalHours: 2, message: '背景同步僅支援 Android APK' };
+  }
+  const cfg = cfgOverride === undefined ? getServerConfig() : cfgOverride;
+  if (enabled && (!cfg?.baseUrl || !cfg?.accessToken)) {
+    return {
+      enabled: false,
+      intervalHours: 2,
+      message: '請先登入雲端帳號（Google 一鍵登入）才能在背景自動上傳 Health Connect 數據',
+    };
+  }
+  const res = await NativeHealthConnect.configureBackgroundSync({
+    enabled,
+    baseUrl: cfg?.baseUrl ?? '',
+    accessToken: cfg?.accessToken ?? '',
+    refreshToken: cfg?.refreshToken ?? '',
+  });
+  return {
+    enabled: res.enabled,
+    intervalHours: res.intervalHours,
+    message: res.enabled
+      ? `已開啟背景自動同步（每 ${res.intervalHours} 小時自動讀取體脂計與 Health Connect 並上傳雲端）✓`
+      : '已關閉背景定時同步',
+  };
+}
+
+/**
+ * Keeps WorkManager's SharedPreferences credentials fresh whenever WebView rotates tokens or signs out.
+ */
+export async function syncNativeBackgroundCredentials(cfg: ServerConfig | null): Promise<void> {
+  if (!isAndroidNativeRuntime()) return;
+  try {
+    const state = await NativeHealthConnect.getBackgroundSyncState();
+    if (!cfg || !cfg.baseUrl || !cfg.accessToken) {
+      if (state.enabled) {
+        await NativeHealthConnect.configureBackgroundSync({ enabled: false });
+      }
+      return;
+    }
+    if (state.enabled) {
+      await NativeHealthConnect.configureBackgroundSync({
+        enabled: true,
+        baseUrl: cfg.baseUrl,
+        accessToken: cfg.accessToken,
+        refreshToken: cfg.refreshToken ?? '',
+      });
+    }
+  } catch {
+    // non-fatal on unsupported environments
+  }
+}
+
+/**
+ * On App startup, adopts newer OAuth tokens if Android WorkManager rotated them in the background.
+ */
+export async function adoptRotatedBackgroundTokensIfNewer(): Promise<boolean> {
+  if (!isAndroidNativeRuntime()) return false;
+  try {
+    const state = await NativeHealthConnect.getBackgroundSyncState();
+    if (state.accessToken && state.tokensUpdatedAtMs) {
+      return adoptRotatedServerTokens(
+        state.accessToken,
+        state.refreshToken,
+        state.tokensUpdatedAtMs
+      );
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 export async function openNativeHealthConnectSettings() {

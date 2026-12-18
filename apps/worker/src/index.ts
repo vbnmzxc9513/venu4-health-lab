@@ -470,8 +470,8 @@ export default {
     }
   },
 
-  /** Scheduled Cloudflare Cron Trigger (08:00, 13:00, 22:00 UTC+8) with error capture & timezone awareness */
-  async scheduled(_controller: ScheduledController, env: WorkerEnv): Promise<void> {
+  /** Scheduled Cloudflare Cron Trigger (hourly: 2d lookback, 3d at 08:00 & 22:00 UTC+8) */
+  async scheduled(controller: ScheduledController, env: WorkerEnv): Promise<void> {
     if (!env.GARMIN_PERSONAL_API_KEY) return;
     const kv = new VaultKvStore(env);
     const vault = createVaultGateway(env, kv);
@@ -480,7 +480,9 @@ export default {
     try {
       const bundle = await vault.computeDashboardBundle();
       const end = getTodayInTimezone(bundle.profile.timezone);
-      const start = shiftIsoDate(end, -2);
+      const utcHour = new Date(controller.scheduledTime || Date.now()).getUTCHours();
+      const lookbackDays = utcHour === 0 || utcHour === 14 ? 2 : 1;
+      const start = shiftIsoDate(end, -lookbackDays);
       const fetched = await garmin.fetchRangeDetailed(start, end);
       await vault.upsertGarminMetrics(
         fetched.metrics,

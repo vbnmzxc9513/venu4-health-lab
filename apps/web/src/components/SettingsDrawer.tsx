@@ -31,7 +31,9 @@ import {
 import { startGoogleSignIn } from '../native/googleAuth';
 import {
   checkNativeHealthConnectAvailability,
+  configureNativeBackgroundSync,
   openNativeHealthConnectSettings,
+  requestNativeBackgroundHealthPermission,
   requestNativeHealthConnectPermissions,
   syncFromNativeHealthConnect,
   type HealthConnectAvailabilityResult,
@@ -108,6 +110,9 @@ export function SettingsDrawer(props: Props) {
     grantedCount: 0,
     totalCount: 9,
     allGranted: false,
+    backgroundSupported: false,
+    backgroundGranted: false,
+    backgroundSyncEnabled: false,
     statusMessage: '偵測中...',
   });
   const [hcBusy, setHcBusy] = useState(false);
@@ -388,6 +393,93 @@ export function SettingsDrawer(props: Props) {
                 )}
               </div>
 
+              {/* Android WorkManager 2-hour Background Health Connect Sync */}
+              {hcInfo.isAndroidNative && hcInfo.available && (
+                <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-black text-xs">🌙 背景自動同步體脂計（每 2 小時）</div>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                        hcInfo.backgroundSyncEnabled && hcInfo.backgroundGranted
+                          ? 'bg-[var(--success-soft)] text-[var(--success-lip)]'
+                          : 'bg-[var(--card)] text-[var(--muted)]'
+                      }`}
+                    >
+                      {hcInfo.backgroundSyncEnabled && hcInfo.backgroundGranted ? '自動排程中 ✓' : '未開啟'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-bold text-[var(--muted)] leading-relaxed">
+                    開啟後即使沒打開 App，手機每 2 小時也會自動把 Health Connect 裡新量到的 Tanita 體脂／體重上傳雲端給 Gemini 讀取。
+                  </p>
+                  {hcInfo.lastBgSyncAt && (
+                    <div className="text-[11px] font-bold text-[var(--primary)]">
+                      上次背景執行：{hcInfo.lastBgSyncAt.slice(5, 16).replace('T', ' ')}
+                      {hcInfo.lastBgSyncMessage ? ` · ${hcInfo.lastBgSyncMessage}` : ''}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    {!(hcInfo.backgroundSyncEnabled && hcInfo.backgroundGranted) ? (
+                      <button
+                        type="button"
+                        disabled={hcBusy}
+                        onClick={async () => {
+                          setHcBusy(true);
+                          setHcMsg(null);
+                          try {
+                            if (hcInfo.grantedCount === 0) {
+                              const basePerm = await requestNativeHealthConnectPermissions();
+                              if (!basePerm.granted) {
+                                setHcMsg('請先允許基本的 Health Connect 讀取權限');
+                                return;
+                              }
+                            }
+                            if (!hcInfo.backgroundGranted) {
+                              const bgPerm = await requestNativeBackgroundHealthPermission();
+                              if (bgPerm.supported === false) {
+                                setHcMsg('此裝置系統版本暫不支援 Health Connect 背景讀取（開 App 時仍會自動同步）');
+                                return;
+                              }
+                              if (!bgPerm.backgroundGranted) {
+                                setHcMsg('尚未允許「背景讀取健康資料」權限，可再試一次或到系統設定開啟');
+                                return;
+                              }
+                            }
+                            const res = await configureNativeBackgroundSync(true);
+                            setHcMsg(res.message);
+                            setHcInfo(await checkNativeHealthConnectAvailability());
+                          } catch (err) {
+                            setHcMsg(err instanceof Error ? err.message : '開啟背景同步失敗');
+                          } finally {
+                            setHcBusy(false);
+                          }
+                        }}
+                        className="btn-3d btn-3d-green px-3.5 py-2 text-xs"
+                      >
+                        {hcBusy ? '設定中...' : '開啟背景自動同步'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={hcBusy}
+                        onClick={async () => {
+                          setHcBusy(true);
+                          try {
+                            const res = await configureNativeBackgroundSync(false);
+                            setHcMsg(res.message);
+                            setHcInfo(await checkNativeHealthConnectAvailability());
+                          } finally {
+                            setHcBusy(false);
+                          }
+                        }}
+                        className="btn-3d btn-3d-ghost px-3 py-1.5 text-xs text-[var(--muted)]"
+                      >
+                        關閉背景同步
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Quick weight / bodyfat entry */}
               <div className="pt-2 border-t-2 border-[var(--bg)] grid grid-cols-3 gap-2">
                 <input
@@ -428,6 +520,9 @@ export function SettingsDrawer(props: Props) {
                   </span>
                 )}
               </div>
+              <p className="text-[11px] font-bold text-[var(--muted)]">
+                ⏱️ 雲端每 1 小時自動從 Garmin Connect 同步一次；打開或切回 App 間隔超過 15 分鐘也會自動靜默刷新。
+              </p>
 
               {signedInEmail ? (
                 <div className="p-3 rounded-2xl bg-[var(--success-soft)] border-2 border-[var(--success)] flex items-center justify-between gap-2">

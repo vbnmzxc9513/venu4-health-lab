@@ -5,20 +5,8 @@ import android.net.Uri
 import android.os.Build
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.PermissionController
-import androidx.health.connect.client.permission.HealthPermission
-import androidx.health.connect.client.records.BodyFatRecord
-import androidx.health.connect.client.records.ExerciseSessionRecord
-import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
-import androidx.health.connect.client.records.OxygenSaturationRecord
-import androidx.health.connect.client.records.Record
-import androidx.health.connect.client.records.RespiratoryRateRecord
-import androidx.health.connect.client.records.RestingHeartRateRecord
-import androidx.health.connect.client.records.SleepSessionRecord
-import androidx.health.connect.client.records.StepsRecord
-import androidx.health.connect.client.records.WeightRecord
-import androidx.health.connect.client.request.ReadRecordsRequest
-import androidx.health.connect.client.time.TimeRangeFilter
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
@@ -30,16 +18,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import java.time.Duration
-import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneId
-import kotlin.math.roundToInt
-import kotlin.reflect.KClass
 
 /**
- * Native Capacitor Plugin wrapping Google Jetpack Health Connect SDK 1.1.0 (read-only).
- * Outputs normalized daily JSON matching Worker `POST /api/ingest/health-connect` Zod contract.
+ * Native Capacitor Plugin wrapping Google Jetpack Health Connect SDK 1.1.0 (read-only)
+ * plus Jetpack WorkManager periodic background sync (every 2 hours).
  */
 @CapacitorPlugin(name = "HealthConnect")
 class HealthConnectPlugin : Plugin() {
@@ -48,18 +30,11 @@ class HealthConnectPlugin : Plugin() {
     @Volatile
     private var pendingPermissionCall: PluginCall? = null
 
+    @Volatile
+    private var pendingIsBackgroundRequest: Boolean = false
+
     companion object {
-        val READ_PERMISSIONS: Set<String> = setOf(
-            HealthPermission.getReadPermission(WeightRecord::class),
-            HealthPermission.getReadPermission(BodyFatRecord::class),
-            HealthPermission.getReadPermission(StepsRecord::class),
-            HealthPermission.getReadPermission(SleepSessionRecord::class),
-            HealthPermission.getReadPermission(RestingHeartRateRecord::class),
-            HealthPermission.getReadPermission(HeartRateVariabilityRmssdRecord::class),
-            HealthPermission.getReadPermission(OxygenSaturationRecord::class),
-            HealthPermission.getReadPermission(RespiratoryRateRecord::class),
-            HealthPermission.getReadPermission(ExerciseSessionRecord::class),
-        )
+        val READ_PERMISSIONS: Set<String> = HealthConnectReader.READ_PERMISSIONS
 
         @JvmStatic
         fun createPermissionContract(): ActivityResultContract<Set<String>, Set<String>> {
@@ -74,15 +49,29 @@ class HealthConnectPlugin : Plugin() {
 
     fun onPermissionResult(granted: Set<String>) {
         val call = pendingPermissionCall ?: return
+        val wasBg = pendingIsBackgroundRequest
         pendingPermissionCall = null
+        pendingIsBackgroundRequest = false
+
+        val coreMatched = granted.intersect(READ_PERMISSIONS)
+        val bgGranted = granted.contains(HealthConnectReader.BACKGROUND_PERMISSION)
         val ret = JSObject().apply {
-            put("granted", granted.isNotEmpty())
-            put("allGranted", granted.containsAll(READ_PERMISSIONS))
-            put("grantedCount", granted.size)
+            put("granted", if (wasBg) bgGranted else coreMatched.isNotEmpty())
+            put("allGranted", coreMatched.containsAll(READ_PERMISSIONS))
+            put("grantedCount", coreMatched.size)
             put("totalCount", READ_PERMISSIONS.size)
+            put("backgroundGranted", bgGranted)
             put("grantedPermissions", JSArray(granted.toList()))
         }
         call.resolve(ret)
+    }
+
+    private fun isBackgroundFeatureSupported(client: HealthConnectClient): Boolean {
+        return runCatching {
+            client.features.getFeatureStatus(
+                HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_IN_BACKGROUND
+            ) == HealthConnectFeatures.FEATURE_STATUS_AVAILABLE
+        }.getOrDefault(false)
     }
 
     @PluginMethod
@@ -94,12 +83,22 @@ class HealthConnectPlugin : Plugin() {
             else -> "unavailable"
         }
 
+        val sp = HealthConnectSyncWorker.prefs(context)
+        val bgEnabled = sp.getBoolean(HealthConnectSyncWorker.KEY_ENABLED, false)
+        val lastBgAt = sp.getString(HealthConnectSyncWorker.KEY_LAST_SYNC_AT, null)
+        val lastBgMsg = sp.getString(HealthConnectSyncWorker.KEY_LAST_SYNC_MSG, null)
+
         if (status != HealthConnectClient.SDK_AVAILABLE) {
             val ret = JSObject().apply {
                 put("availability", availability)
                 put("available", false)
                 put("grantedCount", 0)
                 put("totalCount", READ_PERMISSIONS.size)
+                put("backgroundSupported", false)
+                put("backgroundGranted", false)
+                put("backgroundSyncEnabled", bgEnabled)
+                lastBgAt?.let { put("lastBgSyncAt", it) }
+                lastBgMsg?.let { put("lastBgSyncMessage", it) }
             }
             call.resolve(ret)
             return
@@ -110,6 +109,9 @@ class HealthConnectPlugin : Plugin() {
                 val client = HealthConnectClient.getOrCreate(context)
                 val granted = client.permissionController.getGrantedPermissions()
                 val matched = granted.intersect(READ_PERMISSIONS)
+                val bgSupported = isBackgroundFeatureSupported(client)
+                val bgGranted = granted.contains(HealthConnectReader.BACKGROUND_PERMISSION)
+
                 val ret = JSObject().apply {
                     put("availability", availability)
                     put("available", true)
@@ -117,6 +119,11 @@ class HealthConnectPlugin : Plugin() {
                     put("totalCount", READ_PERMISSIONS.size)
                     put("allGranted", matched.size == READ_PERMISSIONS.size)
                     put("grantedPermissions", JSArray(matched.toList()))
+                    put("backgroundSupported", bgSupported)
+                    put("backgroundGranted", bgGranted)
+                    put("backgroundSyncEnabled", bgEnabled)
+                    lastBgAt?.let { put("lastBgSyncAt", it) }
+                    lastBgMsg?.let { put("lastBgSyncMessage", it) }
                 }
                 call.resolve(ret)
             } catch (e: Exception) {
@@ -167,6 +174,7 @@ class HealthConnectPlugin : Plugin() {
                         put("allGranted", true)
                         put("grantedCount", READ_PERMISSIONS.size)
                         put("totalCount", READ_PERMISSIONS.size)
+                        put("backgroundGranted", alreadyGranted.contains(HealthConnectReader.BACKGROUND_PERMISSION))
                         put("grantedPermissions", JSArray(READ_PERMISSIONS.toList()))
                     }
                     call.resolve(ret)
@@ -174,6 +182,7 @@ class HealthConnectPlugin : Plugin() {
                 }
 
                 pendingPermissionCall = call
+                pendingIsBackgroundRequest = false
                 activity.runOnUiThread {
                     try {
                         main.launchHealthConnectPermissions(READ_PERMISSIONS)
@@ -188,65 +197,104 @@ class HealthConnectPlugin : Plugin() {
         }
     }
 
-    private suspend fun <T : Record> readAllPages(
-        client: HealthConnectClient,
-        recordType: KClass<T>,
-        filter: TimeRangeFilter
-    ): List<T> {
-        val out = mutableListOf<T>()
-        var pageToken: String? = null
-        var pages = 0
-        do {
-            val response = client.readRecords(
-                ReadRecordsRequest(
-                    recordType = recordType,
-                    timeRangeFilter = filter,
-                    pageToken = pageToken
-                )
-            )
-            out.addAll(response.records)
-            pageToken = response.pageToken
-            pages += 1
-        } while (pageToken != null && pages < 10)
-        return out
+    @PluginMethod
+    fun requestBackgroundPermission(call: PluginCall) {
+        val status = HealthConnectClient.getSdkStatus(context)
+        if (status != HealthConnectClient.SDK_AVAILABLE) {
+            call.reject("此裝置尚未安裝或啟用 Android Health Connect")
+            return
+        }
+        val main = activity as? MainActivity
+        if (main == null) {
+            call.reject("無法存取 MainActivity 權限啟動器")
+            return
+        }
+
+        scope.launch {
+            try {
+                val client = HealthConnectClient.getOrCreate(context)
+                if (!isBackgroundFeatureSupported(client)) {
+                    call.resolve(JSObject().apply {
+                        put("granted", false)
+                        put("backgroundGranted", false)
+                        put("supported", false)
+                    })
+                    return@launch
+                }
+                val alreadyGranted = client.permissionController.getGrantedPermissions()
+                if (alreadyGranted.contains(HealthConnectReader.BACKGROUND_PERMISSION)) {
+                    call.resolve(JSObject().apply {
+                        put("granted", true)
+                        put("backgroundGranted", true)
+                        put("supported", true)
+                    })
+                    return@launch
+                }
+
+                pendingPermissionCall = call
+                pendingIsBackgroundRequest = true
+                activity.runOnUiThread {
+                    try {
+                        main.launchHealthConnectPermissions(setOf(HealthConnectReader.BACKGROUND_PERMISSION))
+                    } catch (e: Exception) {
+                        pendingPermissionCall = null
+                        pendingIsBackgroundRequest = false
+                        call.reject("無法開啟背景讀取權限授權頁：${e.message}", e)
+                    }
+                }
+            } catch (e: Exception) {
+                call.reject("檢查背景讀取權限失敗：${e.message}", e)
+            }
+        }
     }
 
-    private data class DayBucket(
-        val date: String,
-        var weightKg: Double? = null,
-        var weightTime: Instant? = null,
-        var bodyFatPct: Double? = null,
-        var bodyFatTime: Instant? = null,
-        var stepsTotal: Long = 0L,
-        var sleepTotalMin: Int? = null,
-        var sleepDeepMin: Int? = null,
-        var sleepRemMin: Int? = null,
-        var sleepLightMin: Int? = null,
-        var sleepAwakeMin: Int? = null,
-        val rhrSamples: MutableList<Long> = mutableListOf(),
-        val hrvSamples: MutableList<Double> = mutableListOf(),
-        val spo2Samples: MutableList<Double> = mutableListOf(),
-        val respSamples: MutableList<Double> = mutableListOf(),
-        val workouts: MutableList<JSObject> = mutableListOf()
-    )
+    @PluginMethod
+    fun configureBackgroundSync(call: PluginCall) {
+        val enabled = call.getBoolean("enabled") ?: false
+        val baseUrl = (call.getString("baseUrl") ?: "").trim().trimEnd('/')
+        val accessToken = (call.getString("accessToken") ?: "").trim()
+        val refreshToken = (call.getString("refreshToken") ?: "").trim()
 
-    private fun mapExerciseType(type: Int): String = when (type) {
-        ExerciseSessionRecord.EXERCISE_TYPE_RUNNING,
-        ExerciseSessionRecord.EXERCISE_TYPE_RUNNING_TREADMILL -> "running"
-        ExerciseSessionRecord.EXERCISE_TYPE_BADMINTON,
-        ExerciseSessionRecord.EXERCISE_TYPE_RACQUETBALL,
-        ExerciseSessionRecord.EXERCISE_TYPE_SQUASH,
-        ExerciseSessionRecord.EXERCISE_TYPE_TENNIS -> "badminton"
-        ExerciseSessionRecord.EXERCISE_TYPE_BIKING,
-        ExerciseSessionRecord.EXERCISE_TYPE_BIKING_STATIONARY -> "cycling"
-        ExerciseSessionRecord.EXERCISE_TYPE_SWIMMING_POOL,
-        ExerciseSessionRecord.EXERCISE_TYPE_SWIMMING_OPEN_WATER -> "swimming"
-        ExerciseSessionRecord.EXERCISE_TYPE_STRENGTH_TRAINING,
-        ExerciseSessionRecord.EXERCISE_TYPE_WEIGHTLIFTING,
-        ExerciseSessionRecord.EXERCISE_TYPE_CALISTHENICS -> "strength"
-        ExerciseSessionRecord.EXERCISE_TYPE_WALKING -> "walking"
-        ExerciseSessionRecord.EXERCISE_TYPE_HIGH_INTENSITY_INTERVAL_TRAINING -> "hiit"
-        else -> "other"
+        val sp = HealthConnectSyncWorker.prefs(context)
+        val editor = sp.edit().putBoolean(HealthConnectSyncWorker.KEY_ENABLED, enabled)
+        if (baseUrl.isNotBlank()) editor.putString(HealthConnectSyncWorker.KEY_BASE_URL, baseUrl)
+        if (accessToken.isNotBlank()) {
+            editor.putString(HealthConnectSyncWorker.KEY_ACCESS_TOKEN, accessToken)
+            editor.putLong(HealthConnectSyncWorker.KEY_TOKENS_UPDATED_AT, System.currentTimeMillis())
+        }
+        if (refreshToken.isNotBlank()) {
+            editor.putString(HealthConnectSyncWorker.KEY_REFRESH_TOKEN, refreshToken)
+        }
+        if (!enabled && baseUrl.isBlank() && accessToken.isBlank()) {
+            editor.remove(HealthConnectSyncWorker.KEY_ACCESS_TOKEN)
+            editor.remove(HealthConnectSyncWorker.KEY_REFRESH_TOKEN)
+        }
+        editor.apply()
+
+        val effectiveEnabled = enabled &&
+            (sp.getString(HealthConnectSyncWorker.KEY_BASE_URL, "") ?: "").isNotBlank() &&
+            (sp.getString(HealthConnectSyncWorker.KEY_ACCESS_TOKEN, "") ?: "").isNotBlank()
+
+        HealthConnectSyncWorker.schedule(context, effectiveEnabled)
+
+        call.resolve(JSObject().apply {
+            put("enabled", effectiveEnabled)
+            put("intervalHours", 2)
+        })
+    }
+
+    @PluginMethod
+    fun getBackgroundSyncState(call: PluginCall) {
+        val sp = HealthConnectSyncWorker.prefs(context)
+        val ret = JSObject().apply {
+            put("enabled", sp.getBoolean(HealthConnectSyncWorker.KEY_ENABLED, false))
+            sp.getString(HealthConnectSyncWorker.KEY_LAST_SYNC_AT, null)?.let { put("lastBgSyncAt", it) }
+            sp.getString(HealthConnectSyncWorker.KEY_LAST_SYNC_MSG, null)?.let { put("lastBgSyncMessage", it) }
+            sp.getString(HealthConnectSyncWorker.KEY_ACCESS_TOKEN, null)?.let { put("accessToken", it) }
+            sp.getString(HealthConnectSyncWorker.KEY_REFRESH_TOKEN, null)?.let { put("refreshToken", it) }
+            put("tokensUpdatedAtMs", sp.getLong(HealthConnectSyncWorker.KEY_TOKENS_UPDATED_AT, 0L))
+        }
+        call.resolve(ret)
     }
 
     @PluginMethod
@@ -257,188 +305,22 @@ class HealthConnectPlugin : Plugin() {
             return
         }
 
-        val days = (call.getInt("days") ?: 7).coerceIn(1, 30)
+        val days = (call.getInt("days") ?: 30).coerceIn(1, 30)
         scope.launch {
             try {
-                val client = HealthConnectClient.getOrCreate(context)
-                val granted = client.permissionController.getGrantedPermissions()
-                if (granted.intersect(READ_PERMISSIONS).isEmpty()) {
+                val summary = HealthConnectReader.readDailySummary(context, days)
+                if (summary.grantedCount == 0) {
                     call.reject("尚未授權任何 Health Connect 讀取權限，請先授權")
                     return@launch
                 }
-
-                val zone = ZoneId.systemDefault()
-                val today = LocalDate.now(zone)
-                val startInstant = today.minusDays((days - 1).toLong()).atStartOfDay(zone).toInstant()
-                val endInstant = Instant.now()
-                val filter = TimeRangeFilter.between(startInstant, endInstant)
-
-                val buckets = linkedMapOf<String, DayBucket>()
-                fun bucketFor(instant: Instant): DayBucket {
-                    val dateKey = instant.atZone(zone).toLocalDate().toString()
-                    return buckets.getOrPut(dateKey) { DayBucket(dateKey) }
-                }
-
-                val hasWeightPerm = granted.contains(HealthPermission.getReadPermission(WeightRecord::class))
-                val hasBodyFatPerm = granted.contains(HealthPermission.getReadPermission(BodyFatRecord::class))
-                var rawWeightCount = 0
-                var rawBodyFatCount = 0
-
-                // 1. Weight (latest measurement of each day)
-                if (hasWeightPerm) {
-                    runCatching { readAllPages(client, WeightRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        val kg = (rec.weight.inKilograms * 10.0).roundToInt() / 10.0
-                        if (kg in 20.0..300.0) {
-                            rawWeightCount += 1
-                            val b = bucketFor(rec.time)
-                            if (b.weightTime == null || rec.time.isAfter(b.weightTime)) {
-                                b.weightKg = kg
-                                b.weightTime = rec.time
-                            }
-                        }
-                    }
-                }
-
-                // 2. Body Fat % (handles both 0..100 percentage and rare 0..1 fraction writers)
-                if (hasBodyFatPerm) {
-                    runCatching { readAllPages(client, BodyFatRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        val rawVal = rec.percentage.value
-                        val normalized = if (rawVal in 0.02..0.70) rawVal * 100.0 else rawVal
-                        val pct = (normalized * 10.0).roundToInt() / 10.0
-                        if (pct in 3.0..65.0) {
-                            rawBodyFatCount += 1
-                            val b = bucketFor(rec.time)
-                            if (b.bodyFatTime == null || rec.time.isAfter(b.bodyFatTime)) {
-                                b.bodyFatPct = pct
-                                b.bodyFatTime = rec.time
-                            }
-                        }
-                    }
-                }
-
-                // 3. Steps (sum per local day)
-                if (granted.contains(HealthPermission.getReadPermission(StepsRecord::class))) {
-                    runCatching { readAllPages(client, StepsRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        val b = bucketFor(rec.endTime)
-                        b.stepsTotal += rec.count.coerceAtLeast(0L)
-                    }
-                }
-
-                // 4. Sleep Sessions (grouped by morning wake date)
-                if (granted.contains(HealthPermission.getReadPermission(SleepSessionRecord::class))) {
-                    runCatching { readAllPages(client, SleepSessionRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        val b = bucketFor(rec.endTime)
-                        val totalMin = Duration.between(rec.startTime, rec.endTime).toMinutes().toInt()
-                        if (totalMin in 1..1440) {
-                            b.sleepTotalMin = ((b.sleepTotalMin ?: 0) + totalMin).coerceAtMost(1440)
-                        }
-                        var deep = 0
-                        var rem = 0
-                        var light = 0
-                        var awake = 0
-                        for (stage in rec.stages) {
-                            val mins = Duration.between(stage.startTime, stage.endTime).toMinutes().toInt()
-                            if (mins <= 0) continue
-                            when (stage.stage) {
-                                SleepSessionRecord.STAGE_TYPE_DEEP -> deep += mins
-                                SleepSessionRecord.STAGE_TYPE_REM -> rem += mins
-                                SleepSessionRecord.STAGE_TYPE_LIGHT -> light += mins
-                                SleepSessionRecord.STAGE_TYPE_AWAKE,
-                                SleepSessionRecord.STAGE_TYPE_AWAKE_IN_BED -> awake += mins
-                            }
-                        }
-                        if (deep > 0) b.sleepDeepMin = ((b.sleepDeepMin ?: 0) + deep).coerceAtMost(900)
-                        if (rem > 0) b.sleepRemMin = ((b.sleepRemMin ?: 0) + rem).coerceAtMost(900)
-                        if (light > 0) b.sleepLightMin = ((b.sleepLightMin ?: 0) + light).coerceAtMost(900)
-                        if (awake > 0) b.sleepAwakeMin = ((b.sleepAwakeMin ?: 0) + awake).coerceAtMost(900)
-                    }
-                }
-
-                // 5. Resting Heart Rate
-                if (granted.contains(HealthPermission.getReadPermission(RestingHeartRateRecord::class))) {
-                    runCatching { readAllPages(client, RestingHeartRateRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        if (rec.beatsPerMinute in 25L..180L) {
-                            bucketFor(rec.time).rhrSamples.add(rec.beatsPerMinute)
-                        }
-                    }
-                }
-
-                // 6. HRV (rMSSD)
-                if (granted.contains(HealthPermission.getReadPermission(HeartRateVariabilityRmssdRecord::class))) {
-                    runCatching { readAllPages(client, HeartRateVariabilityRmssdRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        if (rec.heartRateVariabilityMillis in 5.0..350.0) {
-                            bucketFor(rec.time).hrvSamples.add(rec.heartRateVariabilityMillis)
-                        }
-                    }
-                }
-
-                // 7. SpO2
-                if (granted.contains(HealthPermission.getReadPermission(OxygenSaturationRecord::class))) {
-                    runCatching { readAllPages(client, OxygenSaturationRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        val raw = rec.percentage.value
-                        val norm = if (raw in 0.5..1.0) raw * 100.0 else raw
-                        if (norm in 50.0..100.0) {
-                            bucketFor(rec.time).spo2Samples.add(norm)
-                        }
-                    }
-                }
-
-                // 8. Respiratory Rate
-                if (granted.contains(HealthPermission.getReadPermission(RespiratoryRateRecord::class))) {
-                    runCatching { readAllPages(client, RespiratoryRateRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        if (rec.rate in 4.0..60.0) {
-                            bucketFor(rec.time).respSamples.add(rec.rate)
-                        }
-                    }
-                }
-
-                // 9. Exercise Sessions
-                if (granted.contains(HealthPermission.getReadPermission(ExerciseSessionRecord::class))) {
-                    runCatching { readAllPages(client, ExerciseSessionRecord::class, filter) }.getOrNull()?.forEach { rec ->
-                        val b = bucketFor(rec.startTime)
-                        val durMin = Duration.between(rec.startTime, rec.endTime).toMinutes().toInt().coerceIn(1, 1440)
-                        val mappedType = mapExerciseType(rec.exerciseType)
-                        if (b.workouts.size < 20) {
-                            val wObj = JSObject().apply {
-                                put("id", rec.metadata.id.ifBlank { "${b.date}-${rec.startTime.epochSecond}" })
-                                put("name", rec.title?.takeIf { it.isNotBlank() } ?: mappedType)
-                                put("type", mappedType)
-                                put("durationMinutes", durMin)
-                            }
-                            b.workouts.add(wObj)
-                        }
-                    }
-                }
-
-                val recordsArr = JSArray()
-                buckets.values.sortedBy { it.date }.forEach { b ->
-                    val obj = JSObject().apply {
-                        put("date", b.date)
-                        b.weightKg?.let { put("weightKg", it) }
-                        b.bodyFatPct?.let { put("bodyFatPct", it) }
-                        if (b.stepsTotal > 0L) put("stepsTotal", b.stepsTotal.coerceAtMost(200000L))
-                        b.sleepTotalMin?.let { put("sleepTotalMinutes", it.coerceIn(0, 1440)) }
-                        b.sleepDeepMin?.let { put("sleepDeepMinutes", it.coerceIn(0, 900)) }
-                        b.sleepRemMin?.let { put("sleepRemMinutes", it.coerceIn(0, 900)) }
-                        b.sleepLightMin?.let { put("sleepLightMinutes", it.coerceIn(0, 900)) }
-                        b.sleepAwakeMin?.let { put("sleepAwakeMinutes", it.coerceIn(0, 900)) }
-                        if (b.rhrSamples.isNotEmpty()) put("restingHr", b.rhrSamples.average().roundToInt().coerceIn(25, 180))
-                        if (b.hrvSamples.isNotEmpty()) put("hrvRmssdMs", ((b.hrvSamples.average() * 10.0).roundToInt() / 10.0).coerceIn(5.0, 350.0))
-                        if (b.spo2Samples.isNotEmpty()) put("spo2Avg", ((b.spo2Samples.average() * 10.0).roundToInt() / 10.0).coerceIn(50.0, 100.0))
-                        if (b.respSamples.isNotEmpty()) put("respirationBrpm", ((b.respSamples.average() * 10.0).roundToInt() / 10.0).coerceIn(4.0, 60.0))
-                        if (b.workouts.isNotEmpty()) put("workouts", JSArray(b.workouts))
-                    }
-                    recordsArr.put(obj)
-                }
-
                 val ret = JSObject().apply {
-                    put("records", recordsArr)
-                    put("daysScanned", days)
-                    put("grantedCount", granted.intersect(READ_PERMISSIONS).size)
-                    put("hasWeightPermission", hasWeightPerm)
-                    put("hasBodyFatPermission", hasBodyFatPerm)
-                    put("rawWeightCount", rawWeightCount)
-                    put("rawBodyFatCount", rawBodyFatCount)
+                    put("records", JSArray(summary.records.toString()))
+                    put("daysScanned", summary.daysScanned)
+                    put("grantedCount", summary.grantedCount)
+                    put("hasWeightPermission", summary.hasWeightPermission)
+                    put("hasBodyFatPermission", summary.hasBodyFatPermission)
+                    put("rawWeightCount", summary.rawWeightCount)
+                    put("rawBodyFatCount", summary.rawBodyFatCount)
                 }
                 call.resolve(ret)
             } catch (e: Exception) {
