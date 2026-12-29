@@ -151,6 +151,15 @@ export function buildExpertPrompt(input: PromptBuildInput): string {
     lines.push(
       `- 重訓（近 ${sportBreakdown.windowDays} 天）：${strength.sessions} 次 | 週均有效組數 ${strength.weeklySets} 組 | 均 RIR ${strength.avgRir ?? '—'} | sRPE ${strength.srpeTotalAu} AU | 近 72h 肌群：${strength.recentMuscleGroups72h.join('、') || '無紀錄'}`
     );
+    const extraSports = (sportBreakdown.categories ?? []).filter(
+      (c) => !['running', 'badminton', 'strength'].includes(c.key) && c.sessions > 0
+    );
+    for (const c of extraSports) {
+      const distStr = c.totalDistanceKm > 0 ? ` / ${c.totalDistanceKm} km` : '';
+      lines.push(
+        `- ${c.label}：累計 ${c.sessions} 次 / ${c.totalMinutes} 分鐘${distStr} | 均/峰心率 ${c.avgHr ?? '—'}/${c.peakHr ?? '—'} bpm | 總負荷 ${c.srpeTotalAu} AU`
+      );
+    }
     if (sportBreakdown.dailyEnergy) {
       const e = sportBreakdown.dailyEnergy;
       lines.push(

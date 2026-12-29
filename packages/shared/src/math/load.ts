@@ -312,6 +312,80 @@ export interface PendingSrpeWorkout {
   durationMinutes: number;
 }
 
+export type SportAccent = 'blue' | 'orange' | 'green' | 'cyan' | 'teal' | 'purple' | 'rose';
+
+export interface SportMeta {
+  key: string;
+  label: string;
+  icon: string;
+  accent: SportAccent;
+  isDistanceSport: boolean;
+}
+
+export interface SportSessionPoint {
+  id: string;
+  date: string;
+  name: string;
+  type: WorkoutSummary['type'];
+  durationMinutes: number;
+  distanceKm: number | null;
+  avgPaceSecPerKm: number | null;
+  avgHr: number | null;
+  maxHr: number | null;
+  activeCalories: number | null;
+  aerobicTe: number | null;
+  anaerobicTe: number | null;
+  efficiencyFactor: number | null;
+  au: number;
+  srpe: number;
+  isManualSrpe: boolean;
+  hrZoneSeconds?: [number, number, number, number, number];
+  totalSets?: number;
+  rir?: number;
+  muscleGroups?: string[];
+}
+
+export interface SportCategoryAnalytics {
+  key: string;
+  label: string;
+  icon: string;
+  accent: SportAccent;
+  isDistanceSport: boolean;
+  sessions: number;
+  sessions28d: number;
+  lastDate: string;
+  totalMinutes: number;
+  avgMinutes: number;
+  longestMinutes: number;
+  totalDistanceKm: number;
+  totalCalories: number;
+  avgHr: number | null;
+  peakHr: number | null;
+  avgAerobicTe: number | null;
+  avgAnaerobicTe: number | null;
+  highIntensityZ45Minutes: number;
+  avgPaceSecPerKm: number | null;
+  efficiencyFactor: number | null;
+  efTrendPct: number | null;
+  weeklySets: number;
+  avgRir: number | null;
+  recentMuscleGroups72h: string[];
+  srpeTotalAu: number;
+  avgAuPerSession: number;
+  /** % change between earlier half and recent half of sessions (requires >= 2 sessions) */
+  loadTrendPct: number | null;
+  /** bpm change between earlier half and recent half avg HR (requires >= 2 sessions with HR) */
+  hrTrendDelta: number | null;
+  /** % change in session duration between earlier and recent half */
+  durationTrendPct: number | null;
+  /** Cumulative seconds spent in HR zones Z1..Z5 across sessions of this sport */
+  hrZoneTotalsSec: [number, number, number, number, number];
+  /** Sport-specific plain-Chinese coaching insights */
+  insights: string[];
+  /** Chronological session timeline for trend charts & full history */
+  points: SportSessionPoint[];
+}
+
 export interface SportBreakdownSummary {
   windowDays: number;
   running: {
@@ -344,6 +418,8 @@ export interface SportBreakdownSummary {
     srpeTotalAu: number;
     recentMuscleGroups72h: string[];
   };
+  /** Dynamic analytics across ALL sports the user has ever recorded */
+  categories?: SportCategoryAnalytics[];
   /** Daily energy expenditure (kcal) & WHO weekly intensity minutes (target 150m/wk) */
   dailyEnergy?: {
     latestTotalKcal: number | null;
@@ -359,6 +435,75 @@ export interface SportBreakdownSummary {
   pendingSrpeWorkouts: PendingSrpeWorkout[];
   /** Warns when lower-body strength overlaps with running/badminton within 72h */
   lowerBodyOverlapWarning: string | null;
+}
+
+export function classifyWorkoutSport(
+  w: Pick<WorkoutSummary, 'type' | 'name' | 'rawActivityType'>
+): SportMeta {
+  const raw = (w.rawActivityType ?? '').toLowerCase();
+  const name = (w.name ?? '').trim();
+  const text = `${raw} ${name.toLowerCase()}`;
+
+  if (/snowboard|單板|雪板/.test(text)) {
+    return { key: 'snowboard', label: '單板滑雪', icon: '🏂', accent: 'cyan', isDistanceSport: true };
+  }
+  if (/ski|雙板|滑雪/.test(text)) {
+    return { key: 'skiing', label: '雙板滑雪', icon: '⛷️', accent: 'cyan', isDistanceSport: true };
+  }
+  if (/mobility|stretch|flexibility|活動度|伸展|放鬆|暖身|滾筒/.test(text)) {
+    return { key: 'mobility', label: '活動度／伸展', icon: '🧘', accent: 'teal', isDistanceSport: false };
+  }
+  if (/yoga|pilates|瑜珈|瑜伽|皮拉提斯/.test(text)) {
+    return { key: 'yoga', label: '瑜珈／皮拉提斯', icon: '🧘', accent: 'purple', isDistanceSport: false };
+  }
+  if (/badminton|羽球|羽毛球/.test(text)) {
+    return { key: 'badminton', label: '羽球', icon: '🏸', accent: 'orange', isDistanceSport: false };
+  }
+  if (/tennis|squash|pickleball|table_tennis|網球|壁球|桌球|匹克球/.test(text)) {
+    return { key: 'racket_other', label: '持拍球類', icon: '🎾', accent: 'orange', isDistanceSport: false };
+  }
+  if (w.type === 'badminton') {
+    return { key: 'badminton', label: '羽球', icon: '🏸', accent: 'orange', isDistanceSport: false };
+  }
+  if (w.type === 'running' || /run|跑步|慢跑|越野跑|路跑|跑步機/.test(text)) {
+    return { key: 'running', label: '跑步', icon: '🏃', accent: 'blue', isDistanceSport: true };
+  }
+  if (w.type === 'strength' || /strength|weight|重訓|肌力|舉重|健身/.test(text)) {
+    return { key: 'strength', label: '重訓', icon: '🏋️', accent: 'green', isDistanceSport: false };
+  }
+  if (w.type === 'cycling' || /cycl|bike|bik|單車|騎車|自行車|飛輪/.test(text)) {
+    return { key: 'cycling', label: '單車', icon: '🚴', accent: 'blue', isDistanceSport: true };
+  }
+  if (w.type === 'swimming' || /swim|游泳/.test(text)) {
+    return { key: 'swimming', label: '游泳', icon: '🏊', accent: 'cyan', isDistanceSport: true };
+  }
+  if (/hik|mountain|登山|健行|爬山|百岳/.test(text)) {
+    return { key: 'hiking', label: '登山健行', icon: '🥾', accent: 'green', isDistanceSport: true };
+  }
+  if (w.type === 'walking' || /walk|步行|散步|健走/.test(text)) {
+    return { key: 'walking', label: '步行', icon: '🚶', accent: 'teal', isDistanceSport: true };
+  }
+  if (w.type === 'hiit' || /hiit|cardio|tabata|間歇|有氧/.test(text)) {
+    return { key: 'hiit', label: 'HIIT／有氧', icon: '🔥', accent: 'rose', isDistanceSport: false };
+  }
+  if (/climb|boulder|攀岩|抱石/.test(text)) {
+    return { key: 'climbing', label: '攀岩／抱石', icon: '🧗', accent: 'orange', isDistanceSport: false };
+  }
+  if (/row|划船/.test(text)) {
+    return { key: 'rowing', label: '划船', icon: '🚣', accent: 'cyan', isDistanceSport: true };
+  }
+  if (/basketball|soccer|football|volleyball|baseball|籃球|足球|排球|棒球/.test(text)) {
+    return { key: 'team_sport', label: '球類運動', icon: '🏀', accent: 'orange', isDistanceSport: false };
+  }
+
+  const fallbackLabel = name || (w.rawActivityType ? w.rawActivityType.replace(/_/g, ' ') : '其他運動');
+  return {
+    key: `custom:${fallbackLabel.toLowerCase()}`,
+    label: fallbackLabel,
+    icon: '🏅',
+    accent: 'purple',
+    isDistanceSport: false,
+  };
 }
 
 export function formatPaceMinSec(secPerKm: number | null): string {
@@ -582,6 +727,335 @@ export function computeSportBreakdown(
     }
   }
 
+  // Dynamic All-Sports Analytics across ALL records in Vault
+  const sliceDateSet = new Set(slice.map((r) => r.date));
+  const recent3DateSet = new Set(recent3.map((r) => r.date));
+
+  interface CategoryBucket {
+    meta: SportMeta;
+    points: SportSessionPoint[];
+    sessions28d: number;
+    distanceM: number;
+    paceDistanceM: number;
+    paceTimeSec: number;
+    fallbackPaces: number[];
+    calories: number;
+    hrs: number[];
+    peakHr: number | null;
+    aerobicTes: number[];
+    anaerobicTes: number[];
+    efs: number[];
+    hrZones: [number, number, number, number, number];
+    totalSets28d: number;
+    rirs: number[];
+    muscles72h: Set<string>;
+  }
+
+  const buckets = new Map<string, CategoryBucket>();
+  const ensureBucket = (meta: SportMeta): CategoryBucket => {
+    let b = buckets.get(meta.key);
+    if (!b) {
+      b = {
+        meta,
+        points: [],
+        sessions28d: 0,
+        distanceM: 0,
+        paceDistanceM: 0,
+        paceTimeSec: 0,
+        fallbackPaces: [],
+        calories: 0,
+        hrs: [],
+        peakHr: null,
+        aerobicTes: [],
+        anaerobicTes: [],
+        efs: [],
+        hrZones: [0, 0, 0, 0, 0],
+        totalSets28d: 0,
+        rirs: [],
+        muscles72h: new Set<string>(),
+      };
+      buckets.set(meta.key, b);
+    }
+    return b;
+  };
+
+  for (const rec of sorted) {
+    const in28d = sliceDateSet.has(rec.date);
+    const in72h = recent3DateSet.has(rec.date);
+    const ctxByActivity = new Map(rec.workoutContexts.map((c) => [c.activityId, c]));
+    const matchedCtxIds = new Set<string>();
+
+    for (const w of rec.garmin.workouts) {
+      if (w.durationMinutes < 3) continue;
+      const meta = classifyWorkoutSport(w);
+      const b = ensureBucket(meta);
+      const ctx = ctxByActivity.get(w.id);
+      if (ctx) matchedCtxIds.add(ctx.activityId);
+
+      const srpe = ctx ? ctx.srpe : estimateAutoWorkoutSrpe(w);
+      const dur = ctx ? ctx.durationMinutes : w.durationMinutes;
+      const au = Math.round(srpe * dur);
+      const distKm = w.distanceMeters && w.distanceMeters > 0 ? Math.round((w.distanceMeters / 1000) * 100) / 100 : null;
+
+      let pointEf: number | null = null;
+      if (w.distanceMeters && w.distanceMeters > 0) {
+        b.distanceM += w.distanceMeters;
+        if (w.durationMinutes > 0) {
+          b.paceDistanceM += w.distanceMeters;
+          b.paceTimeSec += w.durationMinutes * 60;
+          if (w.avgHr && w.avgHr > 0) {
+            pointEf = Math.round(((w.distanceMeters / w.durationMinutes) / w.avgHr) * 100) / 100;
+            b.efs.push(pointEf);
+          }
+        }
+      } else if (w.avgPaceSecPerKm && w.avgPaceSecPerKm > 0) {
+        b.fallbackPaces.push(w.avgPaceSecPerKm);
+        if (w.avgHr && w.avgHr > 0) {
+          pointEf = Math.round(((1000 / (w.avgPaceSecPerKm / 60)) / w.avgHr) * 100) / 100;
+          b.efs.push(pointEf);
+        }
+      }
+
+      if (in28d) b.sessions28d += 1;
+      if (w.activeCalories && w.activeCalories > 0) b.calories += w.activeCalories;
+      if (w.avgHr && w.avgHr > 0) b.hrs.push(w.avgHr);
+      const peak = w.maxHr ?? w.avgHr ?? null;
+      if (peak !== null && (b.peakHr === null || peak > b.peakHr)) b.peakHr = peak;
+      if (typeof w.aerobicTe === 'number' && w.aerobicTe > 0) b.aerobicTes.push(w.aerobicTe);
+      if (typeof w.anaerobicTe === 'number' && w.anaerobicTe > 0) b.anaerobicTes.push(w.anaerobicTe);
+      if (w.hrZoneSeconds) {
+        b.hrZones[0] += w.hrZoneSeconds[0] ?? 0;
+        b.hrZones[1] += w.hrZoneSeconds[1] ?? 0;
+        b.hrZones[2] += w.hrZoneSeconds[2] ?? 0;
+        b.hrZones[3] += w.hrZoneSeconds[3] ?? 0;
+        b.hrZones[4] += w.hrZoneSeconds[4] ?? 0;
+      }
+      const sets = ctx?.totalSets ?? w.totalSets ?? 0;
+      if (sets > 0 && in28d) b.totalSets28d += sets;
+      if (ctx && typeof ctx.rir === 'number') b.rirs.push(ctx.rir);
+      if (in72h && ctx?.muscleGroups) {
+        for (const mg of ctx.muscleGroups) {
+          if (mg.trim()) b.muscles72h.add(mg.trim());
+        }
+      }
+
+      b.points.push({
+        id: w.id,
+        date: rec.date,
+        name: w.name,
+        type: w.type,
+        durationMinutes: w.durationMinutes,
+        distanceKm: distKm,
+        avgPaceSecPerKm: w.avgPaceSecPerKm ?? null,
+        avgHr: w.avgHr ?? null,
+        maxHr: w.maxHr ?? null,
+        activeCalories: w.activeCalories ?? null,
+        aerobicTe: typeof w.aerobicTe === 'number' ? Math.round(w.aerobicTe * 10) / 10 : null,
+        anaerobicTe: typeof w.anaerobicTe === 'number' ? Math.round(w.anaerobicTe * 10) / 10 : null,
+        efficiencyFactor: pointEf,
+        au,
+        srpe,
+        isManualSrpe: Boolean(ctx),
+        hrZoneSeconds: w.hrZoneSeconds,
+        totalSets: sets > 0 ? sets : undefined,
+        rir: ctx?.rir,
+        muscleGroups: ctx?.muscleGroups,
+      });
+    }
+
+    for (const ctx of rec.workoutContexts) {
+      if (matchedCtxIds.has(ctx.activityId) || ctx.durationMinutes < 3) continue;
+      const meta: SportMeta =
+        ctx.modality === 'racket'
+          ? { key: 'badminton', label: '羽球', icon: '🏸', accent: 'orange', isDistanceSport: false }
+          : ctx.modality === 'strength'
+            ? { key: 'strength', label: '重訓', icon: '🏋️', accent: 'green', isDistanceSport: false }
+            : ctx.modality === 'aerobic'
+              ? { key: 'running', label: '跑步', icon: '🏃', accent: 'blue', isDistanceSport: true }
+              : { key: 'mixed', label: '綜合訓練', icon: '⚡', accent: 'purple', isDistanceSport: false };
+      const b = ensureBucket(meta);
+      if (in28d) b.sessions28d += 1;
+      if (ctx.totalSets && ctx.totalSets > 0 && in28d) b.totalSets28d += ctx.totalSets;
+      if (typeof ctx.rir === 'number') b.rirs.push(ctx.rir);
+      if (in72h && ctx.muscleGroups) {
+        for (const mg of ctx.muscleGroups) {
+          if (mg.trim()) b.muscles72h.add(mg.trim());
+        }
+      }
+      b.points.push({
+        id: ctx.activityId,
+        date: rec.date,
+        name: meta.label,
+        type: ctx.modality === 'racket' ? 'badminton' : ctx.modality === 'strength' ? 'strength' : 'other',
+        durationMinutes: ctx.durationMinutes,
+        distanceKm: null,
+        avgPaceSecPerKm: null,
+        avgHr: null,
+        maxHr: null,
+        activeCalories: null,
+        aerobicTe: null,
+        anaerobicTe: null,
+        efficiencyFactor: null,
+        au: Math.round(ctx.srpe * ctx.durationMinutes),
+        srpe: ctx.srpe,
+        isManualSrpe: true,
+        totalSets: ctx.totalSets,
+        rir: ctx.rir,
+        muscleGroups: ctx.muscleGroups,
+      });
+    }
+  }
+
+  const computeHalfPctTrend = (vals: number[]): number | null => {
+    if (vals.length < 2) return null;
+    const mid = Math.floor(vals.length / 2);
+    const earlier = mean(vals.slice(0, mid));
+    const recent = mean(vals.slice(mid));
+    if (earlier <= 0) return null;
+    return Math.round(((recent - earlier) / earlier) * 1000) / 10;
+  };
+
+  const computeHalfDelta = (vals: number[]): number | null => {
+    if (vals.length < 2) return null;
+    const mid = Math.floor(vals.length / 2);
+    return Math.round((mean(vals.slice(mid)) - mean(vals.slice(0, mid))) * 10) / 10;
+  };
+
+  const categories: SportCategoryAnalytics[] = [...buckets.values()]
+    .map((b): SportCategoryAnalytics => {
+      const sessions = b.points.length;
+      const totalMinutes = Math.round(b.points.reduce((s, p) => s + p.durationMinutes, 0));
+      const avgMinutes = sessions > 0 ? Math.round(totalMinutes / sessions) : 0;
+      const longestMinutes = b.points.reduce((m, p) => Math.max(m, p.durationMinutes), 0);
+      const totalDistanceKm = Math.round((b.distanceM / 1000) * 10) / 10;
+      const totalCalories = Math.round(b.calories);
+      const avgHr = b.hrs.length > 0 ? Math.round(mean(b.hrs)) : null;
+      const avgAerobicTe = b.aerobicTes.length > 0 ? Math.round(mean(b.aerobicTes) * 10) / 10 : null;
+      const avgAnaerobicTe = b.anaerobicTes.length > 0 ? Math.round(mean(b.anaerobicTes) * 10) / 10 : null;
+      const highIntensityZ45Minutes = Math.round((b.hrZones[3] + b.hrZones[4]) / 60);
+      const catAvgPace =
+        b.paceDistanceM > 0
+          ? Math.round(b.paceTimeSec / (b.paceDistanceM / 1000))
+          : b.fallbackPaces.length > 0
+            ? Math.round(mean(b.fallbackPaces))
+            : null;
+      const catEf = b.efs.length > 0 ? Math.round(mean(b.efs) * 100) / 100 : null;
+      const catEfTrend = b.efs.length >= 2 ? computeHalfPctTrend(b.efs) : null;
+      const srpeTotalAu = Math.round(b.points.reduce((s, p) => s + p.au, 0));
+      const avgAuPerSession = sessions > 0 ? Math.round(srpeTotalAu / sessions) : 0;
+      const loadTrendPct = computeHalfPctTrend(b.points.map((p) => p.au));
+      const durationTrendPct = computeHalfPctTrend(b.points.map((p) => p.durationMinutes));
+      const hrTrendDelta = computeHalfDelta(b.hrs);
+      const lastDate = b.points[b.points.length - 1]?.date ?? '';
+
+      // Sport-specific plain-Chinese coaching insights
+      const insights: string[] = [];
+      const hoursStr = totalMinutes >= 120 ? `${(totalMinutes / 60).toFixed(1)} 小時` : `${totalMinutes} 分鐘`;
+
+      if (b.meta.key === 'snowboard' || b.meta.key === 'skiing') {
+        insights.push(
+          `累計 ${sessions} 趟共滑行 ${totalDistanceKm} km（${hoursStr}），單次最長 ${longestMinutes} 分鐘、總消耗 ${totalCalories.toLocaleString()} kcal。`
+        );
+        insights.push(
+          `雪板屬長時間下肢離心與核心耐力負荷${avgHr ? `（均心率 ${avgHr} / 峰值 ${b.peakHr ?? avgHr} bpm）` : ''}，連續多日滑行後建議補充碳水與電解質，並觀察隔夜 HRV 與股四頭痠痛。`
+        );
+      } else if (b.meta.key === 'mobility' || b.meta.key === 'yoga') {
+        insights.push(
+          `累計 ${sessions} 次共 ${hoursStr}（平均每次 ${avgMinutes} 分鐘）${avgHr ? `，平均心率 ${avgHr} bpm，維持在低壓恢復區間` : ''}。`
+        );
+        insights.push(
+          `規律安排活動度與伸展能有效改善關節活動範圍、加速重訓或高衝擊運動後的筋膜放鬆。`
+        );
+      } else if (b.meta.key === 'running') {
+        insights.push(
+          `累計 ${sessions} 次共 ${totalDistanceKm} km，平均配速 ${formatPaceMinSec(catAvgPace)}${catEf ? `、有氧效率 EF ${catEf}` : ''}。`
+        );
+        if (catEfTrend !== null) {
+          insights.push(
+            catEfTrend >= 0
+              ? `近期有氧效率提升 ${catEfTrend > 0 ? '+' : ''}${catEfTrend}%，代表同配速下心血管負擔更輕鬆。`
+              : `近期有氧效率略降 ${catEfTrend}%，可能受疲勞、氣溫或配速偏快影響，可穿插輕鬆 Zone 2 慢跑打底。`
+          );
+        }
+      } else if (b.meta.key === 'badminton' || b.meta.key === 'racket_other') {
+        insights.push(
+          `累計 ${sessions} 場共 ${hoursStr}，均心率 ${avgHr ?? '—'} / 峰值 ${b.peakHr ?? '—'} bpm，高強度 Z4–Z5 累計 ${highIntensityZ45Minutes} 分鐘。`
+        );
+        if (avgAnaerobicTe !== null) {
+          insights.push(
+            `平均無氧訓練效果 ${avgAnaerobicTe}，多拍急停折返對下肢爆發力與阿基里斯腱負荷高，隔日宜搭配活動度伸展。`
+          );
+        }
+      } else if (b.meta.key === 'strength') {
+        insights.push(
+          `累計 ${sessions} 次重訓共 ${hoursStr}（平均每次 ${avgMinutes} 分鐘、均心率 ${avgHr ?? '—'} bpm）。`
+        );
+        if (b.totalSets28d > 0 || b.rirs.length > 0) {
+          insights.push(
+            `近 28 天週均有效組數 ${Math.round((b.totalSets28d / weeks) * 10) / 10} 組${b.rirs.length > 0 ? `、平均 RIR ${Math.round(mean(b.rirs) * 10) / 10}` : ''}；點下方各筆紀錄可補充肌群與組數。`
+          );
+        } else {
+          insights.push(
+            `點下方單筆重訓可快速記錄肌群、組數與 RIR，幫助狐狸教練自動偵測下肢負荷重疊。`
+          );
+        }
+      } else {
+        insights.push(
+          `累計 ${sessions} 次共 ${hoursStr}${totalDistanceKm > 0 ? `、總距離 ${totalDistanceKm} km` : ''}${totalCalories > 0 ? `、消耗 ${totalCalories.toLocaleString()} kcal` : ''}。`
+        );
+      }
+
+      if (loadTrendPct !== null && sessions >= 2) {
+        if (loadTrendPct >= 15) {
+          insights.push(`近期單次平均負荷較前期上升 +${loadTrendPct}%（均 ${avgAuPerSession} AU），增量明顯，記得留意恢復節奏。`);
+        } else if (loadTrendPct <= -15) {
+          insights.push(`近期單次平均負荷較前期下降 ${loadTrendPct}%（均 ${avgAuPerSession} AU），處於減量或輕鬆維持期。`);
+        } else {
+          insights.push(`近期單次負荷穩定（變化 ${loadTrendPct >= 0 ? '+' : ''}${loadTrendPct}%，均 ${avgAuPerSession} AU）。`);
+        }
+      }
+
+      return {
+        key: b.meta.key,
+        label: b.meta.label,
+        icon: b.meta.icon,
+        accent: b.meta.accent,
+        isDistanceSport: b.meta.isDistanceSport || totalDistanceKm > 0,
+        sessions,
+        sessions28d: b.sessions28d,
+        lastDate,
+        totalMinutes,
+        avgMinutes,
+        longestMinutes,
+        totalDistanceKm,
+        totalCalories,
+        avgHr,
+        peakHr: b.peakHr,
+        avgAerobicTe,
+        avgAnaerobicTe,
+        highIntensityZ45Minutes,
+        avgPaceSecPerKm: catAvgPace,
+        efficiencyFactor: catEf,
+        efTrendPct: catEfTrend,
+        weeklySets: Math.round((b.totalSets28d / weeks) * 10) / 10,
+        avgRir: b.rirs.length > 0 ? Math.round(mean(b.rirs) * 10) / 10 : null,
+        recentMuscleGroups72h: [...b.muscles72h],
+        srpeTotalAu,
+        avgAuPerSession,
+        loadTrendPct,
+        hrTrendDelta,
+        durationTrendPct,
+        hrZoneTotalsSec: b.hrZones,
+        insights,
+        points: b.points,
+      };
+    })
+    .sort((a, b) => {
+      const dateCmp = b.lastDate.localeCompare(a.lastDate);
+      if (dateCmp !== 0) return dateCmp;
+      return b.totalMinutes - a.totalMinutes;
+    });
+
   return {
     windowDays,
     running: {
@@ -614,6 +1088,7 @@ export function computeSportBreakdown(
       srpeTotalAu: Math.round(strSrpeAu),
       recentMuscleGroups72h,
     },
+    categories,
     dailyEnergy,
     pendingSrpeWorkouts,
     lowerBodyOverlapWarning,

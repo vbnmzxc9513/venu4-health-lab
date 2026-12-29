@@ -1,5 +1,14 @@
-import { useState } from 'react';
-import { estimateAutoWorkoutSrpe, formatPaceMinSec, type WorkoutSummary } from '@venu4/shared';
+import { useMemo, useState } from 'react';
+import {
+  classifyWorkoutSport,
+  computeSportBreakdown,
+  estimateAutoWorkoutSrpe,
+  formatPaceMinSec,
+  type SportAccent,
+  type SportCategoryAnalytics,
+  type SportSessionPoint,
+  type WorkoutSummary,
+} from '@venu4/shared';
 import type { DashboardBundle } from '../api';
 
 interface Props {
@@ -9,13 +18,80 @@ interface Props {
   onShowInfo: (title: string, body: string) => void;
 }
 
+type DetailMetric = 'au' | 'duration' | 'hr' | 'distance' | 'pace';
+
+const ACCENT_STYLES: Record<SportAccent, { soft: string; fg: string; stroke: string }> = {
+  blue: { soft: 'var(--secondary)', fg: 'var(--secondary-fg)', stroke: 'var(--primary)' },
+  orange: { soft: 'var(--warning-soft)', fg: 'var(--warning-lip)', stroke: 'var(--fox)' },
+  green: { soft: 'var(--success-soft)', fg: 'var(--success-lip)', stroke: 'var(--success)' },
+  cyan: { soft: '#e0f2fe', fg: '#0369a1', stroke: '#0284c7' },
+  teal: { soft: '#ccfbf1', fg: '#0f766e', stroke: '#0d9488' },
+  purple: { soft: '#f3e8ff', fg: '#7e22ce', stroke: '#9333ea' },
+  rose: { soft: 'var(--error-soft)', fg: 'var(--error-lip)', stroke: 'var(--error)' },
+};
+
+const HR_ZONE_META = [
+  { label: 'Z1 恢復', color: '#94a3b8' },
+  { label: 'Z2 有氧', color: '#38bdf8' },
+  { label: 'Z3 節奏', color: '#22c55e' },
+  { label: 'Z4 閾值', color: '#f59e0b' },
+  { label: 'Z5 極限', color: '#ef4444' },
+] as const;
+
+function formatMinutesCompact(min: number): string {
+  if (min >= 120) return `${(min / 60).toFixed(1)}h`;
+  return `${Math.round(min)}分`;
+}
+
+function defaultMetricForCategory(cat: SportCategoryAnalytics): DetailMetric {
+  if (cat.key === 'running' && cat.points.some((p) => p.avgPaceSecPerKm)) return 'pace';
+  if (cat.isDistanceSport && cat.totalDistanceKm > 0) return 'distance';
+  if (cat.points.some((p) => p.au > 0)) return 'au';
+  return 'duration';
+}
+
 export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onShowInfo }: Props) {
   const [track, setTrack] = useState<'srpe' | 'aerobic'>('srpe');
+  const [selectedSportKey, setSelectedSportKey] = useState<string | null>(null);
+  const [detailMetric, setDetailMetric] = useState<DetailMetric>('au');
+
   const sb = bundle.sportBreakdown;
   const srpeSlice = bundle.srpeTrack.slice(-30);
   const pmcSlice = bundle.pmcTrack.slice(-30);
   const latestSrpe = srpeSlice[srpeSlice.length - 1];
   const latestPmc = pmcSlice[pmcSlice.length - 1];
+
+  // Always compute fallback categories locally if an older cached bundle omitted `categories`
+  const categories = useMemo<SportCategoryAnalytics[]>(() => {
+    if (sb?.categories && sb.categories.length > 0) return sb.categories;
+    return computeSportBreakdown(bundle.records, bundle.profile, 28).categories ?? [];
+  }, [sb?.categories, bundle.records, bundle.profile]);
+
+  const totalSessionsAll = useMemo(
+    () => categories.reduce((sum, c) => sum + c.sessions, 0),
+    [categories]
+  );
+
+  // Quick lookup from (date::id) -> WorkoutSummary for opening the sRPE logger from detail view
+  const workoutLookup = useMemo(() => {
+    const map = new Map<string, WorkoutSummary>();
+    for (const r of bundle.records) {
+      for (const w of r.garmin.workouts) {
+        map.set(`${r.date}::${w.id}`, w);
+      }
+    }
+    return map;
+  }, [bundle.records]);
+
+  const selectedCategory = useMemo(
+    () => categories.find((c) => c.key === selectedSportKey) ?? null,
+    [categories, selectedSportKey]
+  );
+
+  const openSportDetail = (cat: SportCategoryAnalytics) => {
+    setSelectedSportKey(cat.key);
+    setDetailMetric(defaultMetricForCategory(cat));
+  };
 
   // Collect last 7 days of valid workouts (>= 3 min, newest first)
   const recent7Workouts = [...bundle.records.slice(-7)]
@@ -164,6 +240,569 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
     );
   };
 
+  // Per-sport session trend SVG (bar + line with value labels)
+  const renderSportTrendSvg = (cat: SportCategoryAnalytics, metric: DetailMetric) => {
+    const accent = ACCENT_STYLES[cat.accent];
+    const recentPts = cat.points.slice(-14);
+
+    const getMetricValue = (p: SportSessionPoint): number | null => {
+      switch (metric) {
+        case 'au':
+          return p.au;
+        case 'duration':
+          return p.durationMinutes;
+        case 'hr':
+          return p.avgHr;
+        case 'distance':
+          return p.distanceKm;
+        case 'pace':
+          return p.avgPaceSecPerKm;
+      }
+    };
+
+    const formatVal = (v: number): string => {
+      switch (metric) {
+        case 'au':
+          return `${Math.round(v)}`;
+        case 'duration':
+          return `${Math.round(v)}m`;
+        case 'hr':
+          return `${Math.round(v)}`;
+        case 'distance':
+          return `${v >= 10 ? v.toFixed(1) : v.toFixed(2)}`;
+        case 'pace': {
+          const m = Math.floor(v / 60);
+          const s = Math.round(v % 60);
+          return `${m}:${s.toString().padStart(2, '0')}`;
+        }
+      }
+    };
+
+    const validSeries = recentPts
+      .map((p) => ({ point: p, val: getMetricValue(p) }))
+      .filter((item): item is { point: SportSessionPoint; val: number } => item.val !== null && item.val > 0);
+
+    if (validSeries.length === 0) {
+      return (
+        <div className="p-6 text-center text-xs font-bold text-[var(--muted)] rounded-2xl bg-[var(--bg)]">
+          此指標尚無足夠數據，請切換上方其他指標查看。
+        </div>
+      );
+    }
+
+    const w = 640;
+    const h = 195;
+    const xStart = 48;
+    const xEnd = 612;
+    const yTop = 28;
+    const yBottom = 154;
+    const vals = validSeries.map((s) => s.val);
+    const minRaw = Math.min(...vals);
+    const maxRaw = Math.max(...vals);
+    const isPace = metric === 'pace';
+
+    // For pace, lower sec/km is faster (higher on chart); for others, higher value is higher
+    const yMin = isPace ? Math.max(0, minRaw - 25) : metric === 'hr' ? Math.max(40, minRaw - 12) : 0;
+    const yMax = isPace ? maxRaw + 25 : maxRaw * 1.18 || 10;
+    const span = Math.max(1, yMax - yMin);
+
+    const mapY = (v: number) => {
+      const ratio = (v - yMin) / span;
+      return isPace ? yTop + ratio * (yBottom - yTop) : yBottom - ratio * (yBottom - yTop);
+    };
+
+    const n = validSeries.length;
+    const scaleX = (i: number) =>
+      n === 1 ? (xStart + xEnd) / 2 : xStart + (i / (n - 1)) * (xEnd - xStart);
+    const barW = Math.min(36, Math.max(12, ((xEnd - xStart) / Math.max(n, 4)) * 0.45));
+
+    const linePoints = validSeries
+      .map((s, i) => `${scaleX(i).toFixed(1)},${mapY(s.val).toFixed(1)}`)
+      .join(' ');
+    const avgVal = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const avgY = mapY(avgVal);
+
+    return (
+      <div className="space-y-1.5">
+        <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-auto" role="img" aria-label={`${cat.label} 趨勢圖`}>
+          {/* Baseline & Average Reference Line */}
+          <line x1={xStart} y1={yBottom} x2={xEnd} y2={yBottom} stroke="var(--border)" strokeWidth="1.5" />
+          <line
+            x1={xStart}
+            y1={avgY}
+            x2={xEnd}
+            y2={avgY}
+            stroke={accent.stroke}
+            strokeWidth="1.5"
+            strokeDasharray="5 4"
+            opacity="0.45"
+          />
+          <text x={xStart - 6} y={yTop + 4} textAnchor="end" fontSize="11" fontWeight="700" fill="var(--muted)">
+            {formatVal(isPace ? yMin : yMax)}
+          </text>
+          <text x={xStart - 6} y={yBottom + 4} textAnchor="end" fontSize="11" fontWeight="700" fill="var(--muted)">
+            {formatVal(isPace ? yMax : yMin)}
+          </text>
+
+          {/* Soft rounded bars */}
+          {!isPace &&
+            validSeries.map((s, i) => {
+              const cx = scaleX(i);
+              const cy = mapY(s.val);
+              return (
+                <rect
+                  key={`bar-${s.point.id}-${i}`}
+                  x={cx - barW / 2}
+                  y={cy}
+                  width={barW}
+                  height={Math.max(4, yBottom - cy)}
+                  rx="6"
+                  fill={accent.stroke}
+                  opacity="0.22"
+                />
+              );
+            })}
+
+          {/* Connecting trendline */}
+          {n >= 2 && (
+            <polyline
+              points={linePoints}
+              fill="none"
+              stroke={accent.stroke}
+              strokeWidth="3.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
+
+          {/* Data dots, values, and dates */}
+          {validSeries.map((s, i) => {
+            const cx = scaleX(i);
+            const cy = mapY(s.val);
+            const showDate = n <= 7 || i === 0 || i === n - 1 || i % Math.ceil(n / 6) === 0;
+            return (
+              <g key={`pt-${s.point.id}-${i}`}>
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r="6"
+                  fill="#ffffff"
+                  stroke={accent.stroke}
+                  strokeWidth="3"
+                />
+                {(n <= 8 || i === 0 || i === n - 1 || s.val === maxRaw) && (
+                  <text
+                    x={cx}
+                    y={Math.max(14, cy - 11)}
+                    textAnchor="middle"
+                    fontSize="11"
+                    fontWeight="800"
+                    fill="var(--fg)"
+                  >
+                    {formatVal(s.val)}
+                  </text>
+                )}
+                {showDate && (
+                  <text
+                    x={cx}
+                    y={h - 12}
+                    textAnchor="middle"
+                    fontSize="11"
+                    fontWeight="700"
+                    fill="var(--muted)"
+                  >
+                    {s.point.date.slice(5)}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+        <div className="flex items-center justify-between text-[11px] font-bold text-[var(--muted)] px-1 tabular-nums">
+          <span>
+            虛線為平均：{formatVal(avgVal)}
+            {metric === 'au'
+              ? ' AU'
+              : metric === 'duration'
+                ? ''
+                : metric === 'hr'
+                  ? ' bpm'
+                  : metric === 'distance'
+                    ? ' km'
+                    : ' /km'}
+          </span>
+          <span>顯示最近 {validSeries.length} 次紀錄</span>
+        </div>
+      </div>
+    );
+  };
+
+  // =========================================================================
+  // DRILL-DOWN VIEW: Detailed Trend & Sports-Science Analysis for Selected Sport
+  // =========================================================================
+  if (selectedCategory) {
+    const cat = selectedCategory;
+    const accent = ACCENT_STYLES[cat.accent];
+    const zoneTotalSec = cat.hrZoneTotalsSec.reduce((a, b) => a + b, 0);
+    const hasHrData = cat.points.some((p) => p.avgHr !== null);
+    const hasDistData = cat.points.some((p) => p.distanceKm !== null && p.distanceKm > 0);
+    const hasPaceData = cat.key === 'running' && cat.points.some((p) => p.avgPaceSecPerKm !== null);
+
+    const metricTabs: Array<{ id: DetailMetric; label: string }> = [
+      { id: 'au', label: '負荷 AU' },
+      { id: 'duration', label: '時長' },
+      ...(hasDistData ? [{ id: 'distance' as const, label: '距離 km' }] : []),
+      ...(hasPaceData ? [{ id: 'pace' as const, label: '配速' }] : []),
+      ...(hasHrData ? [{ id: 'hr' as const, label: '心率' }] : []),
+    ];
+
+    const activeMetric: DetailMetric = metricTabs.some((t) => t.id === detailMetric)
+      ? detailMetric
+      : metricTabs[0]!.id;
+
+    return (
+      <div className="space-y-4">
+        {/* Back Button + Quick Sport Switcher Strip */}
+        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+          <button
+            type="button"
+            onClick={() => setSelectedSportKey(null)}
+            className="btn-3d btn-3d-ghost px-3 py-1.5 text-xs shrink-0"
+          >
+            ‹ 全部運動
+          </button>
+          <div className="flex items-center gap-1.5">
+            {categories.map((c) => {
+              const active = c.key === cat.key;
+              return (
+                <button
+                  key={c.key}
+                  type="button"
+                  onClick={() => openSportDetail(c)}
+                  className={`btn-3d px-2.5 py-1.5 text-xs shrink-0 ${
+                    active ? 'btn-3d-primary' : 'btn-3d-ghost text-[var(--muted)]'
+                  }`}
+                >
+                  <span>{c.icon}</span>
+                  <span>{c.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Sport Hero Header + 4 KPI Grid */}
+        <section className="cartoon-hero p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <span
+                className="w-12 h-12 rounded-2xl border-2 border-[var(--ink)] flex items-center justify-center text-2xl shrink-0"
+                style={{ background: accent.soft }}
+              >
+                {cat.icon}
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-xl font-black tracking-tight truncate">{cat.label}</h2>
+                <div className="text-xs font-bold text-[var(--muted)] tabular-nums">
+                  共 {cat.sessions} 次（近 28 天 {cat.sessions28d} 次）· 最近 {cat.lastDate}
+                </div>
+              </div>
+            </div>
+            {cat.loadTrendPct !== null && (
+              <span
+                className="px-2.5 py-1 rounded-full text-xs font-black tabular-nums shrink-0"
+                style={{ background: accent.soft, color: accent.fg }}
+              >
+                負荷 {cat.loadTrendPct >= 0 ? '+' : ''}
+                {cat.loadTrendPct}%
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+              <div className="text-[11px] font-bold text-[var(--muted)]">⏱ 累計時長</div>
+              <div className="text-xl font-black tabular-nums mt-0.5">
+                {formatMinutesCompact(cat.totalMinutes)}
+              </div>
+              <div className="text-[10px] font-bold text-[var(--muted)] tabular-nums">
+                均 {cat.avgMinutes}分 · 最長 {cat.longestMinutes}分
+              </div>
+            </div>
+
+            {cat.totalDistanceKm > 0 ? (
+              <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="text-[11px] font-bold text-[var(--muted)]">🗺️ 總里程</div>
+                <div className="text-xl font-black tabular-nums mt-0.5">
+                  {cat.totalDistanceKm} <span className="text-xs font-bold">km</span>
+                </div>
+                <div className="text-[10px] font-bold text-[var(--muted)] tabular-nums">
+                  {cat.key === 'running' && cat.avgPaceSecPerKm
+                    ? `均配速 ${formatPaceMinSec(cat.avgPaceSecPerKm)}`
+                    : `消耗 ${cat.totalCalories.toLocaleString()} kcal`}
+                </div>
+              </div>
+            ) : (
+              <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+                <div className="text-[11px] font-bold text-[var(--muted)]">🔥 累計消耗</div>
+                <div className="text-xl font-black tabular-nums mt-0.5">
+                  {cat.totalCalories > 0 ? cat.totalCalories.toLocaleString() : '—'}{' '}
+                  <span className="text-xs font-bold">kcal</span>
+                </div>
+                <div className="text-[10px] font-bold text-[var(--muted)] tabular-nums">
+                  {cat.sessions > 0 && cat.totalCalories > 0
+                    ? `單次均 ${Math.round(cat.totalCalories / cat.sessions)} kcal`
+                    : '活動熱量'}
+                </div>
+              </div>
+            )}
+
+            <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+              <div className="text-[11px] font-bold text-[var(--muted)]">❤️ 平均心率</div>
+              <div className="text-xl font-black tabular-nums mt-0.5">
+                {cat.avgHr ?? '—'} <span className="text-xs font-bold">bpm</span>
+              </div>
+              <div className="text-[10px] font-bold text-[var(--muted)] tabular-nums">
+                峰值 {cat.peakHr ?? '—'}
+                {cat.hrTrendDelta !== null
+                  ? ` · ${cat.hrTrendDelta > 0 ? '+' : ''}${cat.hrTrendDelta} bpm`
+                  : ''}
+              </div>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
+              <div className="text-[11px] font-bold text-[var(--muted)]">⚡ 單次均負荷</div>
+              <div className="text-xl font-black tabular-nums mt-0.5">
+                {cat.avgAuPerSession} <span className="text-xs font-bold">AU</span>
+              </div>
+              <div className="text-[10px] font-bold text-[var(--muted)] tabular-nums">
+                累計 {cat.srpeTotalAu.toLocaleString()} AU
+              </div>
+            </div>
+          </div>
+
+          {/* Sport-specific bonus telemetry row */}
+          {cat.key === 'running' && (cat.efficiencyFactor !== null || cat.avgPaceSecPerKm !== null) && (
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs font-extrabold">
+              <span className="px-2.5 py-1 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] tabular-nums">
+                有氧效率 EF：{cat.efficiencyFactor ?? '—'}
+                {cat.efTrendPct !== null
+                  ? ` (${cat.efTrendPct >= 0 ? '+' : ''}${cat.efTrendPct}%)`
+                  : ''}
+              </span>
+              <span className="px-2.5 py-1 rounded-full bg-[var(--bg)] border border-[var(--border)] tabular-nums">
+                平均配速：{formatPaceMinSec(cat.avgPaceSecPerKm)}
+              </span>
+            </div>
+          )}
+
+          {cat.key === 'strength' && (cat.weeklySets > 0 || cat.recentMuscleGroups72h.length > 0) && (
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs font-extrabold">
+              {cat.weeklySets > 0 && (
+                <span className="px-2.5 py-1 rounded-full bg-[var(--success-soft)] text-[var(--success-lip)] tabular-nums">
+                  週均組數：{cat.weeklySets} 組
+                </span>
+              )}
+              {cat.avgRir !== null && (
+                <span className="px-2.5 py-1 rounded-full bg-[var(--bg)] border border-[var(--border)] tabular-nums">
+                  平均 RIR：{cat.avgRir}
+                </span>
+              )}
+              {cat.recentMuscleGroups72h.map((mg) => (
+                <span
+                  key={mg}
+                  className="px-2.5 py-1 rounded-full bg-[var(--bg)] border border-[var(--border)]"
+                >
+                  72h {mg}
+                </span>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Per-Sport Interactive Trend Chart */}
+        <section className="cartoon-card p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-black">📈 {cat.label}趨勢走勢</h3>
+            <div className="flex flex-wrap gap-1.5">
+              {metricTabs.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setDetailMetric(m.id)}
+                  className={`btn-3d px-2.5 py-1 text-[11px] ${
+                    activeMetric === m.id ? 'btn-3d-primary' : 'btn-3d-ghost text-[var(--muted)]'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {renderSportTrendSvg(cat, activeMetric)}
+
+          {cat.points.length === 1 && (
+            <div className="text-[11px] font-bold text-[var(--muted)] text-center">
+              目前累積 1 次紀錄，再完成 1 次即可呈現前後期走勢曲線！
+            </div>
+          )}
+        </section>
+
+        {/* Heart Rate Zone Distribution & Training Effect */}
+        {(zoneTotalSec > 0 || cat.avgAerobicTe !== null || cat.avgAnaerobicTe !== null) && (
+          <section className="cartoon-card p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-black">💓 心率區間與訓練效果</h3>
+              {cat.highIntensityZ45Minutes > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-[var(--warning-soft)] text-[var(--warning-lip)] text-[11px] font-black tabular-nums">
+                  Z4–Z5 高強度 {cat.highIntensityZ45Minutes} 分
+                </span>
+              )}
+            </div>
+
+            {zoneTotalSec > 0 && (
+              <div className="space-y-2">
+                <div className="w-full h-4 rounded-full overflow-hidden flex border-2 border-[var(--ink)] bg-[var(--bg)]">
+                  {cat.hrZoneTotalsSec.map((sec, idx) => {
+                    const pct = (sec / zoneTotalSec) * 100;
+                    if (pct < 1) return null;
+                    return (
+                      <div
+                        key={HR_ZONE_META[idx]!.label}
+                        style={{ width: `${pct}%`, background: HR_ZONE_META[idx]!.color }}
+                        title={`${HR_ZONE_META[idx]!.label}: ${Math.round(sec / 60)}分 (${Math.round(pct)}%)`}
+                      />
+                    );
+                  })}
+                </div>
+                <div className="grid grid-cols-5 gap-1 text-center text-[10px] font-extrabold tabular-nums">
+                  {cat.hrZoneTotalsSec.map((sec, idx) => {
+                    const pct = Math.round((sec / zoneTotalSec) * 100);
+                    return (
+                      <div
+                        key={HR_ZONE_META[idx]!.label}
+                        className="p-1.5 rounded-xl bg-[var(--bg)] border border-[var(--border)]"
+                      >
+                        <div className="flex items-center justify-center gap-1 text-[var(--muted)]">
+                          <span
+                            className="w-2 h-2 rounded-full inline-block"
+                            style={{ background: HR_ZONE_META[idx]!.color }}
+                          />
+                          Z{idx + 1}
+                        </div>
+                        <div className="text-xs font-black mt-0.5">{pct}%</div>
+                        <div className="text-[9px] text-[var(--muted)]">{Math.round(sec / 60)}分</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {(cat.avgAerobicTe !== null || cat.avgAnaerobicTe !== null) && (
+              <div className="grid grid-cols-2 gap-2 text-center">
+                <div className="p-2.5 rounded-2xl bg-[var(--secondary)]/65 border border-[var(--primary)]/30">
+                  <div className="text-[11px] font-extrabold text-[var(--secondary-fg)]">
+                    🫁 平均有氧效果 (TE)
+                  </div>
+                  <div className="text-lg font-black text-[var(--secondary-fg)] tabular-nums">
+                    {cat.avgAerobicTe ?? '—'} <span className="text-[11px] font-bold">/ 5.0</span>
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-2xl bg-[var(--warning-soft)] border border-[var(--warning)]/35">
+                  <div className="text-[11px] font-extrabold text-[var(--warning-lip)]">
+                    ⚡ 平均無氧效果 (TE)
+                  </div>
+                  <div className="text-lg font-black text-[var(--warning-lip)] tabular-nums">
+                    {cat.avgAnaerobicTe ?? '—'} <span className="text-[11px] font-bold">/ 5.0</span>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Fox Coach Sport-Specific Insights */}
+        {cat.insights.length > 0 && (
+          <section className="cartoon-card p-4 space-y-2.5">
+            <h3 className="text-sm font-black">🦊 狐狸教練專項分析</h3>
+            <ul className="space-y-2">
+              {cat.insights.map((line, i) => (
+                <li
+                  key={i}
+                  className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)] text-xs font-bold leading-relaxed text-[var(--fg)]"
+                >
+                  {line}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {/* Full History List for This Sport */}
+        <section className="space-y-2.5">
+          <div className="flex items-center justify-between px-1">
+            <h3 className="text-sm font-black">📋 {cat.label}全部紀錄（{cat.points.length} 筆）</h3>
+            <span className="text-[11px] font-bold text-[var(--muted)]">點右側可微調體感負荷</span>
+          </div>
+
+          <div className="space-y-2">
+            {[...cat.points].reverse().map((p) => {
+              const matchedWorkout = workoutLookup.get(`${p.date}::${p.id}`);
+              const isManual = p.isManualSrpe || loggedWorkoutIds.has(p.id);
+              const details: string[] = [formatMinutesCompact(p.durationMinutes)];
+              if (p.distanceKm) details.push(`${p.distanceKm} km`);
+              if (p.avgPaceSecPerKm && cat.key === 'running') {
+                details.push(formatPaceMinSec(p.avgPaceSecPerKm));
+              }
+              if (p.avgHr) {
+                details.push(`心率 ${p.avgHr}${p.maxHr ? `/${p.maxHr}` : ''}`);
+              }
+              if (p.activeCalories) details.push(`${Math.round(p.activeCalories)} kcal`);
+              if (p.aerobicTe) details.push(`有氧 ${p.aerobicTe}`);
+              if (p.anaerobicTe) details.push(`無氧 ${p.anaerobicTe}`);
+              if (p.muscleGroups?.length) details.push(p.muscleGroups.join('/'));
+              if (p.totalSets) details.push(`${p.totalSets}組`);
+
+              return (
+                <div
+                  key={`${p.date}-${p.id}`}
+                  className="cartoon-card px-4 py-3 flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="font-black text-sm truncate">
+                      {p.name}{' '}
+                      <span className="text-xs font-bold text-[var(--muted)]">{p.date}</span>
+                    </div>
+                    <div className="text-xs font-bold text-[var(--muted)] truncate tabular-nums mt-0.5">
+                      {details.join(' · ')}
+                    </div>
+                  </div>
+
+                  {matchedWorkout && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenWorkoutLogger(matchedWorkout)}
+                      className={`btn-3d px-3 py-1.5 text-xs shrink-0 tabular-nums ${
+                        isManual ? 'btn-3d-soft' : 'btn-3d-ghost'
+                      }`}
+                    >
+                      {isManual ? `✓ ${p.au} AU` : `🤖 ${p.au} AU`}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // OVERVIEW VIEW: All Recorded Sports Grid + Recent 7-Day Log + Dual-Track Load
+  // =========================================================================
   return (
     <div className="space-y-5">
       {/* Lower-body overlap compact alert */}
@@ -177,176 +816,171 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
         </div>
       )}
 
-      {/* Tri-Sport 28d Cards */}
-      {sb && (
-        <section className="space-y-2.5">
-          <div className="flex items-center justify-between px-1">
-            <h2 className="text-base font-black">近 {sb.windowDays} 天三項專項</h2>
-            <button
-              type="button"
-              onClick={() =>
-                onShowInfo(
-                  '三項專項科學分流',
-                  '跑步計入 Track B 有氧 hrTSS PMC 與有氧效率 EF；羽球與重訓走 Track A 全身 sRPE-TL，避免間歇心率或重訓干擾純耐力有氧曲線。'
-                )
+      {/* ALL Recorded Sports Cards (Tap any card for detailed trend & analysis!) */}
+      <section className="space-y-2.5">
+        <div className="flex items-center justify-between px-1">
+          <div>
+            <h2 className="text-base font-black">🏅 做過的全部運動</h2>
+            <p className="text-[11px] font-bold text-[var(--muted)]">
+              {categories.length > 0
+                ? `共 ${categories.length} 種運動 · ${totalSessionsAll} 次紀錄 · 點任一卡片看詳細趨勢與分析`
+                : '同步手錶或 Health Connect 後會自動分類顯示'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              onShowInfo(
+                '全運動自動分類與趨勢分析',
+                '系統會自動把你手錶同步過的每一種運動（包含單板滑雪、活動度、重訓、羽球、跑步與未來任何新項目）分組統計。\n\n點進任一張運動卡片即可查看：單項負荷／時長／距離／心率走勢圖、5 區間心率分佈、有氧／無氧訓練效果，以及狐狸教練專項分析！'
+              )
+            }
+            className="btn-3d btn-3d-ghost w-7 h-7 text-xs rounded-full shrink-0"
+            aria-label="運動分析說明"
+          >
+            ?
+          </button>
+        </div>
+
+        {categories.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+            {categories.map((cat) => {
+              const accent = ACCENT_STYLES[cat.accent];
+
+              // Pick the 2 most meaningful KPIs per sport type
+              let kpi1Label = '累計時長';
+              let kpi1Value = formatMinutesCompact(cat.totalMinutes);
+              let kpi1Unit = '';
+              let kpi2Label = '平均心率';
+              let kpi2Value = cat.avgHr !== null ? `${cat.avgHr}` : '—';
+              let kpi2Unit = cat.avgHr !== null ? 'bpm' : '';
+
+              if (cat.key === 'running') {
+                kpi1Label = '總里程';
+                kpi1Value = `${cat.totalDistanceKm}`;
+                kpi1Unit = 'km';
+                kpi2Label = '有氧效率 EF';
+                kpi2Value = cat.efficiencyFactor !== null ? `${cat.efficiencyFactor}` : formatMinutesCompact(cat.totalMinutes);
+                kpi2Unit = '';
+              } else if (cat.isDistanceSport && cat.totalDistanceKm > 0) {
+                kpi1Label = '總里程';
+                kpi1Value = `${cat.totalDistanceKm}`;
+                kpi1Unit = 'km';
+                kpi2Label = '累計時長';
+                kpi2Value = formatMinutesCompact(cat.totalMinutes);
+                kpi2Unit = '';
+              } else if (cat.key === 'badminton' || cat.key === 'racket_other') {
+                kpi1Label = '累計時長';
+                kpi1Value = formatMinutesCompact(cat.totalMinutes);
+                kpi1Unit = '';
+                kpi2Label = cat.highIntensityZ45Minutes > 0 ? 'Z4–5 高強度' : '無氧 TE';
+                kpi2Value =
+                  cat.highIntensityZ45Minutes > 0
+                    ? `${cat.highIntensityZ45Minutes}`
+                    : cat.avgAnaerobicTe !== null
+                      ? `${cat.avgAnaerobicTe}`
+                      : `${cat.avgHr ?? '—'}`;
+                kpi2Unit = cat.highIntensityZ45Minutes > 0 ? '分' : '';
+              } else if (cat.key === 'strength') {
+                kpi1Label = '累計時長';
+                kpi1Value = formatMinutesCompact(cat.totalMinutes);
+                kpi1Unit = '';
+                if (cat.weeklySets > 0) {
+                  kpi2Label = '週均組數';
+                  kpi2Value = `${cat.weeklySets}`;
+                  kpi2Unit = '組';
+                } else {
+                  kpi2Label = '累計消耗';
+                  kpi2Value = cat.totalCalories > 0 ? cat.totalCalories.toLocaleString() : '—';
+                  kpi2Unit = cat.totalCalories > 0 ? 'kcal' : '';
+                }
+              } else if (cat.avgHr === null && cat.totalCalories > 0) {
+                kpi2Label = '累計消耗';
+                kpi2Value = cat.totalCalories.toLocaleString();
+                kpi2Unit = 'kcal';
               }
-              className="btn-3d btn-3d-ghost w-7 h-7 text-xs rounded-full"
-              aria-label="專項說明"
-            >
-              ?
-            </button>
-          </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            {/* Running */}
-            <div className="cartoon-card p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className="w-9 h-9 rounded-xl bg-[var(--secondary)] flex items-center justify-center text-lg">
-                    🏃
-                  </span>
-                  <span className="font-black text-base">跑步</span>
-                </div>
-                <span className="px-2.5 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--secondary-fg)] text-xs font-extrabold tabular-nums">
-                  {sb.running.sessions} 次
-                </span>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <div className="text-[11px] font-bold text-[var(--muted)]">里程</div>
-                  <div className="text-xl font-black tabular-nums">
-                    {sb.running.totalDistanceKm} <span className="text-xs font-bold">km</span>
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[11px] font-bold text-[var(--muted)]">有氧效率 EF</div>
-                  <div className="text-xl font-black tabular-nums">
-                    {sb.running.efficiencyFactor ?? '—'}
-                    {sb.running.efTrendPct !== null && (
+              return (
+                <button
+                  key={cat.key}
+                  type="button"
+                  onClick={() => openSportDetail(cat)}
+                  className="cartoon-card p-4 space-y-3 text-left cursor-pointer hover:border-[var(--primary)] active:translate-y-0.5 transition-all w-full"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
                       <span
-                        className={`text-xs ml-1 ${
-                          sb.running.efTrendPct >= 0 ? 'text-[var(--success)]' : 'text-[var(--warning)]'
-                        }`}
+                        className="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0"
+                        style={{ background: accent.soft }}
                       >
-                        {sb.running.efTrendPct >= 0 ? '+' : ''}
-                        {sb.running.efTrendPct}%
+                        {cat.icon}
                       </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-              <div className="flex items-center justify-between text-xs font-bold text-[var(--muted)] pt-2 border-t-2 border-[var(--bg)] tabular-nums">
-                <span>配速 {formatPaceMinSec(sb.running.avgPaceSecPerKm)}</span>
-                <span>均心率 {sb.running.avgHr ?? '—'}</span>
-              </div>
-            </div>
-
-            {/* Badminton */}
-            <div className="cartoon-card p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className="w-9 h-9 rounded-xl bg-[var(--warning-soft)] flex items-center justify-center text-lg">
-                    🏸
-                  </span>
-                  <span className="font-black text-base">羽球</span>
-                </div>
-                <span className="px-2.5 py-0.5 rounded-full bg-[var(--warning-soft)] text-[var(--warning-lip)] text-xs font-extrabold tabular-nums">
-                  {sb.badminton.sessions} 次
-                </span>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <div className="text-[11px] font-bold text-[var(--muted)]">Z4–Z5 高強度</div>
-                  <div className="text-xl font-black tabular-nums">
-                    {sb.badminton.highIntensityZ45Minutes} <span className="text-xs font-bold">分</span>
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[11px] font-bold text-[var(--muted)]">無氧 TE</div>
-                  <div className="text-xl font-black tabular-nums">
-                    {sb.badminton.avgAnaerobicTe ?? '—'}
-                  </div>
-                </div>
-              </div>
-              <div className="flex items-center justify-between text-xs font-bold text-[var(--muted)] pt-2 border-t-2 border-[var(--bg)] tabular-nums">
-                <span>
-                  心率 {sb.badminton.avgHr ?? '—'}/{sb.badminton.peakHr ?? '—'}
-                </span>
-                <span>{sb.badminton.srpeTotalAu} AU</span>
-              </div>
-            </div>
-
-            {/* Strength */}
-            <div className="cartoon-card p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className="w-9 h-9 rounded-xl bg-[var(--success-soft)] flex items-center justify-center text-lg">
-                    🏋️
-                  </span>
-                  <span className="font-black text-base">重訓</span>
-                </div>
-                <span className="px-2.5 py-0.5 rounded-full bg-[var(--success-soft)] text-[var(--success-lip)] text-xs font-extrabold tabular-nums">
-                  {sb.strength.sessions} 次
-                </span>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <div className="text-[11px] font-bold text-[var(--muted)]">週均組數</div>
-                  <div className="text-xl font-black tabular-nums">
-                    {sb.strength.weeklySets} <span className="text-xs font-bold">組</span>
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[11px] font-bold text-[var(--muted)]">平均 RIR</div>
-                  <div className="text-xl font-black tabular-nums">
-                    {sb.strength.avgRir !== null ? sb.strength.avgRir : '—'}
-                  </div>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-1 pt-2 border-t-2 border-[var(--bg)] text-[11px] font-extrabold">
-                <span className="text-[var(--muted)] mr-1">72h:</span>
-                {sb.strength.recentMuscleGroups72h.length > 0 ? (
-                  sb.strength.recentMuscleGroups72h.map((mg) => (
+                      <span className="font-black text-base truncate">{cat.label}</span>
+                    </div>
                     <span
-                      key={mg}
-                      className="px-2 py-0.5 rounded-full bg-[var(--bg)] border border-[var(--border)]"
+                      className="px-2.5 py-0.5 rounded-full text-xs font-extrabold tabular-nums shrink-0"
+                      style={{ background: accent.soft, color: accent.fg }}
                     >
-                      {mg}
+                      {cat.sessions} 次
                     </span>
-                  ))
-                ) : (
-                  <span className="text-[var(--muted)]">無紀錄</span>
-                )}
-              </div>
-            </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <div className="text-[11px] font-bold text-[var(--muted)]">{kpi1Label}</div>
+                      <div className="text-xl font-black tabular-nums leading-tight mt-0.5">
+                        {kpi1Value}{' '}
+                        {kpi1Unit && <span className="text-xs font-bold">{kpi1Unit}</span>}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] font-bold text-[var(--muted)]">{kpi2Label}</div>
+                      <div className="text-xl font-black tabular-nums leading-tight mt-0.5">
+                        {kpi2Value}{' '}
+                        {kpi2Unit && <span className="text-xs font-bold">{kpi2Unit}</span>}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between text-xs font-bold text-[var(--muted)] pt-2 border-t-2 border-[var(--bg)] tabular-nums">
+                    <span>
+                      最近 {cat.lastDate.slice(5)}
+                      {cat.totalCalories > 0 ? ` · ${cat.totalCalories.toLocaleString()} kcal` : ''}
+                    </span>
+                    <span className="font-black" style={{ color: accent.fg }}>
+                      看分析 ›
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
-        </section>
-      )}
+        ) : (
+          <div className="cartoon-card p-6 text-center text-sm font-bold text-[var(--muted)]">
+            尚未同步到任何運動紀錄，請點右上角「↻ 同步」從 Garmin 匯入。
+          </div>
+        )}
+      </section>
 
       {/* Recent 7-day Workout Log with watch auto-AU & optional 1-tap adjustment */}
       <section className="space-y-2.5">
         <div className="flex items-center justify-between px-1">
           <h2 className="text-base font-black">近 7 天運動紀錄</h2>
-          <span className="text-xs font-bold text-[var(--muted)]">手錶已自動算負荷 · 點一下可微調</span>
+          <span className="text-xs font-bold text-[var(--muted)]">點項目看分析 · 右側可微調負荷</span>
         </div>
 
         <div className="space-y-2.5">
           {recent7Workouts.length > 0 ? (
             recent7Workouts.map(({ workout: w, ctx }) => {
-              const icon =
-                w.type === 'running'
-                  ? '🏃'
-                  : w.type === 'badminton'
-                    ? '🏸'
-                    : w.type === 'strength'
-                      ? '🏋️'
-                      : '⚡';
+              const sportMeta = classifyWorkoutSport(w);
+              const matchedCat = categories.find((c) => c.key === sportMeta.key);
               const isManual = Boolean(ctx) || loggedWorkoutIds.has(w.id);
               const autoAu = estimateAutoWorkoutSrpe(w) * w.durationMinutes;
-              const detailParts: string[] = [`${w.durationMinutes}分`];
+              const detailParts: string[] = [formatMinutesCompact(w.durationMinutes)];
               if (w.distanceMeters) detailParts.push(`${(w.distanceMeters / 1000).toFixed(1)}km`);
-              if (w.avgPaceSecPerKm) detailParts.push(formatPaceMinSec(w.avgPaceSecPerKm));
+              if (w.avgPaceSecPerKm && w.type === 'running') detailParts.push(formatPaceMinSec(w.avgPaceSecPerKm));
               if (w.avgHr) detailParts.push(`心率 ${w.avgHr}`);
+              if (w.activeCalories) detailParts.push(`${Math.round(w.activeCalories)} kcal`);
               if (ctx?.muscleGroups?.length) detailParts.push(ctx.muscleGroups.join('/'));
               if (ctx?.totalSets ?? w.totalSets) detailParts.push(`${ctx?.totalSets ?? w.totalSets}組`);
 
@@ -355,9 +989,16 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
                   key={`${w.date}-${w.id}`}
                   className="cartoon-card px-4 py-3 flex items-center justify-between gap-3"
                 >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span className="w-10 h-10 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)] flex items-center justify-center text-xl shrink-0">
-                      {icon}
+                  <button
+                    type="button"
+                    onClick={() => matchedCat && openSportDetail(matchedCat)}
+                    className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <span
+                      className="w-10 h-10 rounded-2xl border-2 border-[var(--border)] flex items-center justify-center text-xl shrink-0"
+                      style={{ background: ACCENT_STYLES[sportMeta.accent].soft }}
+                    >
+                      {sportMeta.icon}
                     </span>
                     <div className="min-w-0">
                       <div className="font-black text-sm truncate">
@@ -370,7 +1011,7 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
                         {detailParts.join(' · ')}
                       </div>
                     </div>
-                  </div>
+                  </button>
 
                   <button
                     type="button"
@@ -453,25 +1094,13 @@ export function SportsView({ bundle, loggedWorkoutIds, onOpenWorkoutLogger, onSh
                   <div className="text-lg font-black tabular-nums">{latestPmc.atl7d}</div>
                 </div>
                 <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-                  <div className="text-[11px] font-bold text-[var(--muted)]">新鮮度 (TSB)</div>
-                  <div className="text-lg font-black tabular-nums">{latestPmc.tsb}</div>
+                  <div className="text-[11px] font-bold text-[var(--muted)]">比賽狀態 (TSB)</div>
+                  <div className="text-lg font-black tabular-nums">
+                    {latestPmc.tsb > 0 ? `+${latestPmc.tsb}` : latestPmc.tsb}
+                  </div>
                 </div>
               </div>
               {renderPmcSvg()}
-              <div className="space-y-1.5">
-                <div className="flex justify-between text-xs font-extrabold tabular-nums">
-                  <span>跑步心率區間 ({bundle.zones.weeklyAvgHours}h/週)</span>
-                  <span className="text-[var(--muted)]">
-                    輕鬆 {bundle.zones.zone12Pct}% · 中等 {bundle.zones.zone3Pct}% · 高強{' '}
-                    {bundle.zones.zone45Pct}%
-                  </span>
-                </div>
-                <div className="w-full h-3.5 rounded-full overflow-hidden flex border-2 border-[var(--ink)] bg-[var(--bg)]">
-                  <div style={{ width: `${bundle.zones.zone12Pct}%`, background: 'var(--success)' }} />
-                  <div style={{ width: `${bundle.zones.zone3Pct}%`, background: 'var(--warning)' }} />
-                  <div style={{ width: `${bundle.zones.zone45Pct}%`, background: 'var(--error)' }} />
-                </div>
-              </div>
             </div>
           )}
         </section>

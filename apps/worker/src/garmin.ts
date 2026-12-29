@@ -603,6 +603,7 @@ export class GarminPersonalApiClient {
         date,
         name: String(a.activityName ?? mappedType),
         type: mappedType,
+        rawActivityType: typeKey,
         isAerobicEndurance: mappedType === 'running' || mappedType === 'cycling' || mappedType === 'swimming',
         durationMinutes: Math.round(durationSec / 60),
         distanceMeters,
@@ -941,11 +942,17 @@ export class GarminPersonalApiClient {
                 max: maxHr !== null ? Math.round(maxHr) : null,
               },
               stress: {
-                avg:
-                  asNullableNumber(summaryResp?.averageStressLevel) ??
-                  asNullableNumber(stressResp?.overallStressLevel) ??
-                  asNullableNumber(dto.averageStressLevel),
-                nightAvg: asNullableNumber(dto.avgSleepStress),
+                avg: (() => {
+                  const v =
+                    asNullableNumber(summaryResp?.averageStressLevel) ??
+                    asNullableNumber(stressResp?.overallStressLevel) ??
+                    asNullableNumber(dto.averageStressLevel);
+                  return v !== null && v >= 0 ? v : null;
+                })(),
+                nightAvg: (() => {
+                  const v = asNullableNumber(dto.avgSleepStress);
+                  return v !== null && v >= 0 ? v : null;
+                })(),
                 highMinutes:
                   secondsToNullableMinutes(summaryResp?.highStressDuration) ??
                   secondsToNullableMinutes(stressResp?.highStressDuration),

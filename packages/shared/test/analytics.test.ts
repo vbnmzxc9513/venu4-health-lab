@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildExpertPrompt,
   classifyQuadrant,
+  classifyWorkoutSport,
   computeAerobicPmcTrack,
   computeAerobicZoneDistribution,
   computeAsymmetricSleepDebt,
@@ -299,5 +300,78 @@ describe('@venu4/shared sports-science analytics engine (v3 invariants)', () => 
     expect(breakdown.dailyEnergy!.avgTotalKcal7d).toBeGreaterThan(1500);
     expect(breakdown.dailyEnergy!.weeklyIntensityGoal).toBe(150);
     expect(breakdown.dailyEnergy!.weeklyIntensityMinutes).toBeGreaterThan(0);
+  });
+
+  it('v0.14.0: groups ALL recorded sports (snowboard, mobility, custom) with per-sport trends and insights', () => {
+    expect(
+      classifyWorkoutSport({ type: 'other', name: 'Niseko United 單板滑雪' }).key
+    ).toBe('snowboard');
+    expect(
+      classifyWorkoutSport({ type: 'other', name: 'Kutchan Town 度假村單板滑雪' }).key
+    ).toBe('snowboard');
+    expect(classifyWorkoutSport({ type: 'other', name: '活動度' }).key).toBe('mobility');
+    expect(classifyWorkoutSport({ type: 'other', name: '衝浪' }).label).toBe('衝浪');
+
+    const { records, profile } = generateDemoDataset(12);
+    const d1 = records[records.length - 3]!;
+    const d2 = records[records.length - 2]!;
+    const d3 = records[records.length - 1]!;
+    d1.garmin.workouts.push({
+      id: 'sb-1',
+      date: d1.date,
+      name: 'Niseko United 單板滑雪',
+      type: 'other',
+      isAerobicEndurance: false,
+      durationMinutes: 180,
+      distanceMeters: 15000,
+      avgHr: 102,
+      maxHr: 145,
+      activeCalories: 900,
+      aerobicTe: 1.8,
+    });
+    d2.garmin.workouts.push({
+      id: 'mob-1',
+      date: d2.date,
+      name: '活動度',
+      type: 'other',
+      isAerobicEndurance: false,
+      durationMinutes: 40,
+      avgHr: 84,
+      maxHr: 108,
+      activeCalories: 130,
+    });
+    d3.garmin.workouts.push({
+      id: 'sb-2',
+      date: d3.date,
+      name: 'Kutchan Town 度假村單板滑雪',
+      type: 'other',
+      isAerobicEndurance: false,
+      durationMinutes: 420,
+      distanceMeters: 35000,
+      avgHr: 106,
+      maxHr: 162,
+      activeCalories: 2100,
+      aerobicTe: 2.2,
+      anaerobicTe: 1.8,
+    });
+
+    const breakdown = computeSportBreakdown(records, profile, 28);
+    const cats = breakdown.categories ?? [];
+    const snowboard = cats.find((c) => c.key === 'snowboard')!;
+    const mobility = cats.find((c) => c.key === 'mobility')!;
+
+    expect(snowboard).toBeDefined();
+    expect(snowboard.sessions).toBe(2);
+    expect(snowboard.totalDistanceKm).toBe(50);
+    expect(snowboard.totalCalories).toBe(3000);
+    expect(snowboard.points).toHaveLength(2);
+    expect(snowboard.loadTrendPct).not.toBeNull();
+    expect(snowboard.insights.length).toBeGreaterThanOrEqual(2);
+
+    expect(mobility).toBeDefined();
+    expect(mobility.sessions).toBe(1);
+    expect(mobility.avgHr).toBe(84);
+    // Most recent sport appears first
+    expect(cats[0]!.key).toBe('snowboard');
   });
 });

@@ -878,8 +878,18 @@ export default function App() {
 
   const validLatest = latestRec ? isEffectiveValidNight(latestRec) : false;
   const lightStyle = LIGHT_COPY[bundle.readiness.light];
-  const currentBb = latestRec?.garmin.bodyBattery.current ?? null;
-  const wakeBb = latestRec?.garmin.bodyBattery.wake ?? null;
+  const latestBbRec =
+    latestRec && (latestRec.garmin.bodyBattery.current !== null && latestRec.garmin.bodyBattery.current !== undefined || latestRec.garmin.bodyBattery.wake !== null)
+      ? latestRec
+      : [...bundle.records]
+          .reverse()
+          .find(
+            (r) =>
+              (r.garmin.bodyBattery.current !== null && r.garmin.bodyBattery.current !== undefined) ||
+              r.garmin.bodyBattery.wake !== null
+          ) ?? latestRec;
+  const currentBb = latestBbRec?.garmin.bodyBattery.current ?? null;
+  const wakeBb = latestBbRec?.garmin.bodyBattery.wake ?? null;
   const energyPct = Math.max(
     5,
     Math.min(
@@ -1063,27 +1073,50 @@ export default function App() {
           </div>
         )}
 
-        {bundle.syncStatus?.lastDriveError && (
-          <div className="cartoon-card p-3 bg-[var(--warning-soft)] border-[var(--warning)] flex items-center justify-between gap-2 text-xs font-extrabold">
-            <span className="text-[var(--warning-lip)]">
-              ⚠ Drive 佇列待同步 ({bundle.syncStatus.pendingDriveSyncCount ?? 1})
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  await flushDriveSyncQueue();
-                  await loadInitial();
-                } catch (err) {
-                  setApiError(err instanceof Error ? err.message : '補推失敗');
-                }
-              }}
-              className="btn-3d btn-3d-orange px-3 py-1 text-xs"
-            >
-              立即補推
-            </button>
-          </div>
-        )}
+        {bundle.syncStatus?.lastDriveError && (() => {
+          const isAuthExpired = /invalid_grant|expired|revoked|401/i.test(
+            bundle.syncStatus.lastDriveError
+          );
+          return (
+            <div className="cartoon-card p-3 bg-[var(--warning-soft)] border-[var(--warning)] flex items-center justify-between gap-2 text-xs font-extrabold">
+              <span className="text-[var(--warning-lip)]">
+                {isAuthExpired
+                  ? `⚠ Google Drive 授權已過期（待同步 ${bundle.syncStatus.pendingDriveSyncCount ?? 1} 筆）`
+                  : `⚠ Drive 佇列待同步 (${bundle.syncStatus.pendingDriveSyncCount ?? 1})`}
+              </span>
+              {isAuthExpired ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsTab('connect');
+                    setSettingsOpen(true);
+                  }}
+                  className="btn-3d btn-3d-orange px-3 py-1 text-xs shrink-0"
+                >
+                  重新授權
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await flushDriveSyncQueue();
+                      if (!res.localDemo && res.data.error) {
+                        setApiError(res.data.error);
+                      }
+                      await loadInitial();
+                    } catch (err) {
+                      setApiError(err instanceof Error ? err.message : '補推失敗');
+                    }
+                  }}
+                  className="btn-3d btn-3d-orange px-3 py-1 text-xs shrink-0"
+                >
+                  立即補推
+                </button>
+              )}
+            </div>
+          );
+        })()}
 
         {bundle.readiness.redFlags.length > 0 && (
           <div className="cartoon-card p-3.5 bg-[var(--error-soft)] border-[var(--error)] space-y-1 text-xs font-extrabold">
@@ -1336,27 +1369,41 @@ export default function App() {
               </button>
             )}
 
-            {/* Compact Tri-Sport Quick Strip -> Tap to open Sports Hub */}
+            {/* Compact All-Sports Quick Strip -> Tap to open Sports Hub */}
             {bundle.sportBreakdown && (
               <button
                 type="button"
                 onClick={() => setTab('sports')}
                 className="cartoon-card w-full p-3.5 flex items-center justify-between gap-2 cursor-pointer hover:border-[var(--primary)] transition-colors"
               >
-                <div className="flex flex-wrap items-center gap-3 text-xs font-extrabold tabular-nums">
-                  <span>🏃 {bundle.sportBreakdown.running.totalDistanceKm} km</span>
-                  <span className="text-[var(--border)]">|</span>
-                  <span>🏸 {bundle.sportBreakdown.badminton.sessions} 次</span>
-                  <span className="text-[var(--border)]">|</span>
-                  <span>
-                    🏋️{' '}
-                    {bundle.sportBreakdown.strength.weeklySets > 0
-                      ? `${bundle.sportBreakdown.strength.weeklySets} 組/週`
-                      : `${bundle.sportBreakdown.strength.sessions} 次`}
-                  </span>
+                <div className="flex flex-wrap items-center gap-2.5 text-xs font-extrabold tabular-nums">
+                  {(bundle.sportBreakdown.categories && bundle.sportBreakdown.categories.length > 0
+                    ? bundle.sportBreakdown.categories.slice(0, 3)
+                    : null
+                  )?.map((c, idx) => (
+                    <span key={c.key} className="inline-flex items-center gap-1">
+                      {idx > 0 && <span className="text-[var(--border)] mr-1.5">|</span>}
+                      <span>
+                        {c.icon}{' '}
+                        {c.isDistanceSport && c.totalDistanceKm > 0
+                          ? `${c.totalDistanceKm} km`
+                          : `${c.sessions} 次`}
+                      </span>
+                    </span>
+                  )) ?? (
+                    <>
+                      <span>🏃 {bundle.sportBreakdown.running.totalDistanceKm} km</span>
+                      <span className="text-[var(--border)]">|</span>
+                      <span>🏸 {bundle.sportBreakdown.badminton.sessions} 次</span>
+                      <span className="text-[var(--border)]">|</span>
+                      <span>🏋️ {bundle.sportBreakdown.strength.sessions} 次</span>
+                    </>
+                  )}
                 </div>
                 <span className="text-xs font-black text-[var(--primary)] shrink-0">
-                  運動詳情 →
+                  {bundle.sportBreakdown.categories && bundle.sportBreakdown.categories.length > 0
+                    ? `全部 ${bundle.sportBreakdown.categories.length} 項 →`
+                    : '運動詳情 →'}
                 </span>
               </button>
             )}

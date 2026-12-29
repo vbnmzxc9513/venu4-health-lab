@@ -94,6 +94,8 @@ export interface WorkoutSummary {
   date: string; // YYYY-MM-DD
   name: string;
   type: 'running' | 'badminton' | 'cycling' | 'swimming' | 'strength' | 'walking' | 'hiit' | 'other';
+  /** Raw Garmin activityType.typeKey (e.g. resort_snowboarding, mobility, yoga, hiking) */
+  rawActivityType?: string;
   isAerobicEndurance: boolean;
   durationMinutes: number;
   /** Distance in meters (primarily running / cycling / swimming) */
