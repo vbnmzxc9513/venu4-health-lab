@@ -726,6 +726,7 @@ input{background:#0f172a;border:1px solid #475569;color:#fff}button{background:#
         { token: tokJson.refresh_token, updatedAt: new Date().toISOString() },
         365 * 24 * 3600
       );
+      await kv.delete('google:drive_access_token');
     }
 
     // First-party App 1-tap Google Sign-In -> issue single-use PKCE auth code and return directly to App

@@ -66,11 +66,11 @@ export class GoogleDriveSyncClient {
   }
 
   async resolveRefreshToken(): Promise<string | null> {
-    if (this.env.GOOGLE_REFRESH_TOKEN) return this.env.GOOGLE_REFRESH_TOKEN;
     if (this.kv) {
       const stored = await this.kv.getJson<{ token?: string }>(DRIVE_REFRESH_TOKEN_KV_KEY);
       if (stored?.token) return stored.token;
     }
+    if (this.env.GOOGLE_REFRESH_TOKEN) return this.env.GOOGLE_REFRESH_TOKEN;
     return null;
   }
 

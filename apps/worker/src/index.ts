@@ -190,6 +190,95 @@ export default {
         return oauthRes;
       }
 
+      if (request.method === 'GET' && (path === '/' || path === '/privacy' || path === '/terms')) {
+        const publicHeaders = {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'public, max-age=300',
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (path === '/') {
+          return new Response(
+            `<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Garmin 狐狸教練 — 個人健康與運動科學分析平台</title>
+<style>body{font-family:system-ui,-apple-system,sans-serif;background:#eef6ff;color:#0f172a;margin:0;padding:32px 16px;line-height:1.65}
+.wrap{max-width:680px;margin:0 auto;background:#fff;border:2.5px solid #0f172a;border-bottom:6px solid #0f172a;border-radius:24px;padding:28px}
+h1{margin:0 0 8px;font-size:24px}h2{font-size:16px;margin:20px 0 6px}p,li{color:#334155;font-size:14px}
+a{color:#1d4ed8;font-weight:700}.badge{display:inline-block;background:#dbeafe;color:#1e40af;font-size:12px;font-weight:800;padding:4px 10px;border-radius:999px;margin-bottom:10px}
+footer{margin-top:24px;padding-top:16px;border-top:1px solid #e2e8f0;font-size:13px;display:flex;gap:16px;flex-wrap:wrap}</style></head>
+<body><main class="wrap">
+<span class="badge">Personal Health &amp; Sports Science Vault</span>
+<h1>🦊 Garmin 狐狸教練（FoxCoach for Garmin）</h1>
+<p>這是一個個人專屬的健康與運動科學分析應用程式，用來整合 Garmin 穿戴裝置、Android Health Connect 與個人日常體感紀錄，並安全備份至使用者本人的 Google Drive。</p>
+<h2>主要功能</h2>
+<ul>
+  <li>每日生理狀態與身體電量（Body Battery）、睡眠、HRV、步數與熱量趨勢分析。</li>
+  <li>跑步、羽球、重訓等運動負荷追蹤與恢復評估。</li>
+  <li>以加密 OAuth 2.0 授權將個人健康資料備份至使用者自己的 Google Drive 專屬資料夾（<code>GarminHealthVault/</code>）。</li>
+</ul>
+<footer>
+  <a href="/privacy">隱私權政策（Privacy Policy）</a>
+  <a href="/terms">服務條款（Terms of Service）</a>
+  <a href="/api/health">系統狀態（Health Check）</a>
+</footer>
+</main></body></html>`,
+            { status: 200, headers: publicHeaders }
+          );
+        }
+        if (path === '/privacy') {
+          return new Response(
+            `<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>隱私權政策 — Garmin 狐狸教練</title>
+<style>body{font-family:system-ui,-apple-system,sans-serif;background:#eef6ff;color:#0f172a;margin:0;padding:32px 16px;line-height:1.7}
+.wrap{max-width:720px;margin:0 auto;background:#fff;border:2.5px solid #0f172a;border-bottom:6px solid #0f172a;border-radius:24px;padding:28px}
+h1{margin:0 0 6px;font-size:22px}h2{font-size:16px;margin:20px 0 6px}p,li{color:#334155;font-size:14px}
+a{color:#1d4ed8;font-weight:700}.meta{font-size:12px;color:#64748b;margin-bottom:16px}</style></head>
+<body><main class="wrap">
+<h1>隱私權政策（Privacy Policy）</h1>
+<div class="meta">Garmin 狐狸教練（FoxCoach for Garmin） · 最後更新：2026-12-29</div>
+<p>本應用程式（Garmin 狐狸教練 / Venu 4 Coach）為單人個人自用之健康與運動紀錄工具，僅供帳號擁有者本人存取自身健康資料。</p>
+<h2>1. 蒐集與存取的資料範圍</h2>
+<ul>
+  <li><strong>Google 帳號基本識別資訊（openid、email）</strong>：僅用於驗證是否為經授權之單一擁有者帳號，禁止任何第三方帳號存取。</li>
+  <li><strong>Google Drive 檔案存取權限（<code>https://www.googleapis.com/auth/drive.file</code>）</strong>：僅限存取本應用程式自行建立之備份資料夾（<code>GarminHealthVault/</code>），用於同步與備份使用者本人的健康與運動紀錄 JSON 檔案，絕不讀取、修改或刪除 Google Drive 中的其他任何檔案。</li>
+  <li><strong>穿戴裝置與體感數據</strong>：包含使用者自行連結的 Garmin 裝置數據（如睡眠、HRV、心率、步數、Body Battery、運動紀錄）與 Android Health Connect 體重／體脂數據。</li>
+</ul>
+<h2>2. 資料使用方式與保護</h2>
+<ul>
+  <li>所有資料僅用於向使用者本人呈現健康儀表板、趨勢分析與個人化 AI 教練建議。</li>
+  <li>本應用程式<strong>絕不</strong>將任何使用者資料出售、出租、用於廣告投放或分享給任何未經授權的第三方。</li>
+  <li>本應用程式對 Google API 所取得資訊的使用，完全遵守 Google API 服務使用者資料政策（Google API Services User Data Policy），包含有限使用（Limited Use）規定。</li>
+</ul>
+<h2>3. 資料保存與權限撤銷</h2>
+<ul>
+  <li>備份資料直接儲存於使用者本人的 Google Drive 中，使用者隨時擁有完整控制權與刪除權。</li>
+  <li>使用者可隨時前往 <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener">Google 帳戶權限管理</a> 撤銷本應用程式的存取權限。</li>
+</ul>
+<h2>4. 聯絡方式</h2>
+<p>若對本隱私權政策有任何疑問，請聯繫系統擁有者信箱：<strong>vbnmzxc9513@gmail.com</strong>。</p>
+<p style="margin-top:20px"><a href="/">← 返回首頁</a></p>
+</main></body></html>`,
+            { status: 200, headers: publicHeaders }
+          );
+        }
+        return new Response(
+          `<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>服務條款 — Garmin 狐狸教練</title>
+<style>body{font-family:system-ui,-apple-system,sans-serif;background:#eef6ff;color:#0f172a;margin:0;padding:32px 16px;line-height:1.7}
+.wrap{max-width:720px;margin:0 auto;background:#fff;border:2.5px solid #0f172a;border-bottom:6px solid #0f172a;border-radius:24px;padding:28px}
+h1{margin:0 0 6px;font-size:22px}p{color:#334155;font-size:14px}a{color:#1d4ed8;font-weight:700}</style></head>
+<body><main class="wrap">
+<h1>服務條款（Terms of Service）</h1>
+<p>Garmin 狐狸教練（FoxCoach for Garmin）為個人自用之運動科學與健康數據視覺化工具。本服務提供之所有數據分析僅供個人健康追蹤與訓練參考，不構成任何醫療診斷或治療建議。</p>
+<p>使用者自行決定是否連接 Garmin 與 Google Drive，並可隨時停止使用或撤銷授權。</p>
+<p><a href="/">← 返回首頁</a> · <a href="/privacy">隱私權政策</a></p>
+</main></body></html>`,
+          { status: 200, headers: publicHeaders }
+        );
+      }
+
       if (path === '/api/health') {
         const hasKvDriveRefresh = Boolean(
           await kv.getJson<{ token?: string }>('google:drive_refresh_token')
