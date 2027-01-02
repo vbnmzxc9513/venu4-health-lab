@@ -112,4 +112,61 @@ describe('@venu4/worker Remote MCP & Garmin chunking', () => {
     expect(isEffectiveValidNight(unwornRec)).toBe(false);
     expect(isEffectiveBaselineExcluded(unwornRec)).toBe(true);
   });
+
+  it('v0.15.0: supports get_trends up to 365d with compact weeklySummary and granular get_sport_trends', async () => {
+    const vault = createSeededTestVault();
+    const listEnv = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 10, method: 'tools/list' }, vault, null);
+    const tools = (listEnv.body?.result as { tools: Array<{ name: string }> }).tools;
+    expect(tools.some((t) => t.name === 'get_sport_trends')).toBe(true);
+
+    // 365d get_trends returns compact weeklySummary + last-30d dailySeries
+    const trendsEnv = await handleMcpJsonRpc(
+      {
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'get_trends', arguments: { days: 365 } },
+      },
+      vault,
+      null
+    );
+    const trendsData = JSON.parse(
+      ((trendsEnv.body?.result as { content: Array<{ text: string }> }).content[0]!).text
+    ) as {
+      days: number;
+      dailySeries: unknown[];
+      weeklySummary?: unknown[];
+      sportBreakdown: { categories: Array<{ key: string; sessions: number }> };
+    };
+    expect(trendsData.days).toBe(365);
+    expect(trendsData.dailySeries.length).toBeLessThanOrEqual(30);
+    expect(Array.isArray(trendsData.weeklySummary)).toBe(true);
+    expect(trendsData.sportBreakdown.categories.length).toBeGreaterThan(0);
+
+    // get_sport_trends filters by allTime and sportKey
+    const sportEnv = await handleMcpJsonRpc(
+      {
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'get_sport_trends',
+          arguments: { allTime: true, sportKey: 'running', includeSessions: true },
+        },
+      },
+      vault,
+      null
+    );
+    const sportData = JSON.parse(
+      ((sportEnv.body?.result as { content: Array<{ text: string }> }).content[0]!).text
+    ) as {
+      window: { allTime: boolean; days: number };
+      totalSessions: number;
+      sports: Array<{ key: string; sessions: number; points?: unknown[] }>;
+    };
+    expect(sportData.window.allTime).toBe(true);
+    expect(sportData.totalSessions).toBeGreaterThan(0);
+    expect(sportData.sports[0]?.key).toBe('running');
+    expect(Array.isArray(sportData.sports[0]?.points)).toBe(true);
+  });
 });

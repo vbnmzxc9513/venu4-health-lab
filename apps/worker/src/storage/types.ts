@@ -47,6 +47,8 @@ export interface DirtySyncScope {
   rawHcMonths?: Array<{ month: string; payloads: Record<string, unknown> }>;
   auditMonths?: string[];
   llmExports?: boolean;
+  /** When true (or months.length > 3), commits to SQLite immediately and flushes Drive via batched DO alarms */
+  deferDriveSync?: boolean;
 }
 
 export class DriveApiError extends Error {

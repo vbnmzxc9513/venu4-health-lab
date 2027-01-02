@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  aggregateSportMetricSeries,
   buildExpertPrompt,
   classifyQuadrant,
   classifyWorkoutSport,
@@ -12,12 +13,14 @@ import {
   computeLagAttribution,
   computeSleepAnalytics,
   computeSportBreakdown,
+  computeSportWindowAnalytics,
   computeSrpeLoadTrack,
   DEFAULT_PROFILE,
   estimateAutoWorkoutSrpe,
   evaluateClinicalRedFlags,
   formatPaceMinSec,
   generateDemoDataset,
+  mergeWorkoutsOnlyIntoRecord,
   toLnRmssd,
 } from '../src/index.js';
 
@@ -305,14 +308,20 @@ describe('@venu4/shared sports-science analytics engine (v3 invariants)', () => 
   it('v0.14.0: groups ALL recorded sports (snowboard, mobility, custom) with per-sport trends and insights', () => {
     expect(
       classifyWorkoutSport({ type: 'other', name: 'Niseko United 單板滑雪' }).key
-    ).toBe('snowboard');
+    ).toBe('resort_snowboarding');
     expect(
       classifyWorkoutSport({ type: 'other', name: 'Kutchan Town 度假村單板滑雪' }).key
-    ).toBe('snowboard');
+    ).toBe('resort_snowboarding');
     expect(classifyWorkoutSport({ type: 'other', name: '活動度' }).key).toBe('mobility');
     expect(classifyWorkoutSport({ type: 'other', name: '衝浪' }).label).toBe('衝浪');
 
     const { records, profile } = generateDemoDataset(12);
+    // Clear pre-existing demo mobility/snowboard sessions so this test asserts exact injected totals
+    for (const rec of records) {
+      rec.garmin.workouts = rec.garmin.workouts.filter(
+        (w) => w.rawActivityType !== 'mobility' && w.rawActivityType !== 'resort_snowboarding'
+      );
+    }
     const d1 = records[records.length - 3]!;
     const d2 = records[records.length - 2]!;
     const d3 = records[records.length - 1]!;
@@ -321,6 +330,7 @@ describe('@venu4/shared sports-science analytics engine (v3 invariants)', () => 
       date: d1.date,
       name: 'Niseko United 單板滑雪',
       type: 'other',
+      rawActivityType: 'resort_snowboarding',
       isAerobicEndurance: false,
       durationMinutes: 180,
       distanceMeters: 15000,
@@ -334,6 +344,7 @@ describe('@venu4/shared sports-science analytics engine (v3 invariants)', () => 
       date: d2.date,
       name: '活動度',
       type: 'other',
+      rawActivityType: 'mobility',
       isAerobicEndurance: false,
       durationMinutes: 40,
       avgHr: 84,
@@ -345,6 +356,7 @@ describe('@venu4/shared sports-science analytics engine (v3 invariants)', () => 
       date: d3.date,
       name: 'Kutchan Town 度假村單板滑雪',
       type: 'other',
+      rawActivityType: 'resort_snowboarding',
       isAerobicEndurance: false,
       durationMinutes: 420,
       distanceMeters: 35000,
@@ -357,7 +369,7 @@ describe('@venu4/shared sports-science analytics engine (v3 invariants)', () => 
 
     const breakdown = computeSportBreakdown(records, profile, 28);
     const cats = breakdown.categories ?? [];
-    const snowboard = cats.find((c) => c.key === 'snowboard')!;
+    const snowboard = cats.find((c) => c.key === 'resort_snowboarding')!;
     const mobility = cats.find((c) => c.key === 'mobility')!;
 
     expect(snowboard).toBeDefined();
@@ -372,6 +384,228 @@ describe('@venu4/shared sports-science analytics engine (v3 invariants)', () => 
     expect(mobility.sessions).toBe(1);
     expect(mobility.avgHr).toBe(84);
     // Most recent sport appears first
-    expect(cats[0]!.key).toBe('snowboard');
+    expect(cats[0]!.key).toBe('resort_snowboarding');
+  });
+
+  it('v0.15.0: separates granular rawActivityType, filters active sports by time window + keyword search, and rolls up weighted series', () => {
+    // Granular rawActivityType separation + _v2 normalization + legacy strength alignment
+    expect(classifyWorkoutSport({ type: 'running', rawActivityType: 'running', name: '河濱跑' }).key).toBe('running');
+    expect(classifyWorkoutSport({ type: 'running', rawActivityType: 'treadmill_running', name: '跑步機' }).key).toBe('treadmill_running');
+    expect(classifyWorkoutSport({ type: 'running', rawActivityType: 'trail_running', name: '越野跑' }).key).toBe('trail_running');
+    expect(classifyWorkoutSport({ type: 'badminton', rawActivityType: 'badminton', name: '羽球' }).key).toBe('badminton');
+    expect(classifyWorkoutSport({ type: 'other', rawActivityType: 'tennis_v2', name: '網球' }).key).toBe('tennis');
+    expect(classifyWorkoutSport({ type: 'other', rawActivityType: 'backcountry_snowboarding', name: '野雪' }).key).toBe('backcountry_snowboarding');
+    expect(classifyWorkoutSport({ type: 'strength', name: '重訓' }).key).toBe('strength_training');
+
+    const { records, profile } = generateDemoDataset(65);
+    const anchorDate = records[records.length - 1]!.date;
+
+    // Add a historical treadmill run 200 days ago (outside 180d, inside 365d & all)
+    const oldDate = '2026-05-01';
+    const histRec = mergeWorkoutsOnlyIntoRecord(undefined, oldDate, [
+      {
+        id: 'tread-old',
+        date: oldDate,
+        name: '室內跑步機間歇',
+        type: 'running',
+        rawActivityType: 'treadmill_running',
+        isAerobicEndurance: true,
+        durationMinutes: 35,
+        distanceMeters: 6000,
+        avgHr: 152,
+        locationName: 'Taipei Gym',
+      },
+    ]);
+    const extended = [histRec, ...records];
+
+    const w7 = computeSportWindowAnalytics(extended, profile, 7, { anchorDate });
+    const w365 = computeSportWindowAnalytics(extended, profile, 365, { anchorDate });
+    const wAll = computeSportWindowAnalytics(extended, profile, 'all', { anchorDate });
+
+    // Only sports performed in each window appear
+    expect(w7.categories.every((c) => c.sessions > 0)).toBe(true);
+    expect(w7.categories.some((c) => c.key === 'treadmill_running')).toBe(false);
+    expect(w365.categories.some((c) => c.key === 'treadmill_running')).toBe(true);
+    expect(wAll.categories.some((c) => c.key === 'treadmill_running')).toBe(true);
+
+    // Keyword search matches Chinese label, raw key, or locationName
+    const byLocation = computeSportWindowAnalytics(extended, profile, 'all', {
+      anchorDate,
+      searchQuery: 'Taipei Gym',
+    });
+    expect(byLocation.categories).toHaveLength(1);
+    expect(byLocation.categories[0]!.key).toBe('treadmill_running');
+
+    // Distance-weighted pace rollup test: 2 runs in same week (5km @ 6:00/km = 30min, 10km @ 4:30/km = 45min -> 15km in 75min = 5:00/km = 300s/km)
+    const runCat = w365.categories.find((c) => c.key === 'running');
+    expect(runCat).toBeDefined();
+    const syntheticRunPoints = [
+      {
+        ...runCat!.points[0]!,
+        id: 'p1',
+        date: '2026-12-07',
+        durationMinutes: 30,
+        distanceKm: 5,
+        avgPaceSecPerKm: 360,
+        avgHr: 140,
+      },
+      {
+        ...runCat!.points[0]!,
+        id: 'p2',
+        date: '2026-12-09',
+        durationMinutes: 45,
+        distanceKm: 10,
+        avgPaceSecPerKm: 270,
+        avgHr: 155,
+      },
+    ];
+    const weeklyPace = aggregateSportMetricSeries(syntheticRunPoints, 'pace', 'week');
+    expect(weeklyPace).toHaveLength(1);
+    expect(weeklyPace[0]!.value).toBeCloseTo(300, 1);
+    const weeklyDist = aggregateSportMetricSeries(syntheticRunPoints, 'distance', 'week');
+    expect(weeklyDist[0]!.value).toBeCloseTo(15, 2);
+  });
+
+  it('v0.15.0: sparse 365d activity-only shells do NOT distort 60d HRV baseline, 14d NEAT, or dense sRPE/PMC decay', () => {
+    const { records, profile } = generateDemoDataset(65);
+    const baseHrv = computeHrvSeries(records);
+    const baseBody = computeBodyAnalytics(records, profile);
+    const baseSrpe = computeSrpeLoadTrack(records);
+    const basePmc = computeAerobicPmcTrack(records, profile);
+
+    const sparse1 = mergeWorkoutsOnlyIntoRecord(undefined, '2026-01-15', [
+      {
+        id: 'sparse-run-1',
+        date: '2026-01-15',
+        name: '冬日長跑',
+        type: 'running',
+        rawActivityType: 'running',
+        isAerobicEndurance: true,
+        durationMinutes: 50,
+        distanceMeters: 9000,
+        avgHr: 146,
+        steps: 8500,
+      },
+    ]);
+    const sparse2 = mergeWorkoutsOnlyIntoRecord(undefined, '2026-04-20', [
+      {
+        id: 'sparse-str-1',
+        date: '2026-04-20',
+        name: '重訓',
+        type: 'strength',
+        rawActivityType: 'strength_training',
+        isAerobicEndurance: false,
+        durationMinutes: 60,
+        avgHr: 118,
+      },
+    ]);
+
+    const combined = [sparse1, sparse2, ...records];
+    const nextHrv = computeHrvSeries(combined);
+    const nextBody = computeBodyAnalytics(combined, profile);
+    const nextSrpe = computeSrpeLoadTrack(combined);
+    const nextPmc = computeAerobicPmcTrack(combined, profile);
+
+    // Latest day HRV SWC & NEAT 14d average must be identical
+    const bLatestHrv = baseHrv[baseHrv.length - 1]!;
+    const nLatestHrv = nextHrv[nextHrv.length - 1]!;
+    expect(nLatestHrv.swcLowLn!).toBeCloseTo(bLatestHrv.swcLowLn!, 6);
+    expect(nLatestHrv.swcHighLn!).toBeCloseTo(bLatestHrv.swcHighLn!, 6);
+    expect(nextBody.avgNeatSteps14d).toBe(baseBody.avgNeatSteps14d);
+
+    // Dense calendar decay: sparse workouts >200 days earlier have practically decayed to ~0 by latest day
+    const bLatestSrpe = baseSrpe[baseSrpe.length - 1]!;
+    const nLatestSrpe = nextSrpe[nextSrpe.length - 1]!;
+    expect(nLatestSrpe.acuteEwma7d).toBeCloseTo(bLatestSrpe.acuteEwma7d, 1);
+    expect(nLatestSrpe.chronicUncoupled28d!).toBeCloseTo(bLatestSrpe.chronicUncoupled28d!, 1);
+
+    const bLatestPmc = basePmc[basePmc.length - 1]!;
+    const nLatestPmc = nextPmc[nextPmc.length - 1]!;
+    expect(nLatestPmc.ctl42d).toBeCloseTo(bLatestPmc.ctl42d, 1);
+  });
+
+  it('v0.15.0: tracks 14d daytime naps without deducting from overnight asymmetric sleep debt, and generates deep-insight daily prompts', () => {
+    const { records, profile, reviews, experiments } = generateDemoDataset(65);
+    const sleepAnalytics = computeSleepAnalytics(records, profile);
+    expect(sleepAnalytics.tier1.napDays14d).toBeGreaterThanOrEqual(1);
+    expect(sleepAnalytics.tier1.totalNapMinutes14d).toBeGreaterThan(0);
+
+    // Adding a huge daytime nap must NOT reduce overnight asymmetricSleepDebtMinutes
+    const cloned = structuredClone(records);
+    const latestRec = cloned[cloned.length - 1]!;
+    latestRec.garmin.sleep.napMinutes = 90;
+    const sleepWithBigNap = computeSleepAnalytics(cloned, profile);
+    expect(sleepWithBigNap.tier1.asymmetricSleepDebtMinutes).toBe(
+      sleepAnalytics.tier1.asymmetricSleepDebtMinutes
+    );
+
+    const hrvSeries = computeHrvSeries(records);
+    const srpeTrack = computeSrpeLoadTrack(records);
+    const pmcTrack = computeAerobicPmcTrack(records, profile);
+    const zones = computeAerobicZoneDistribution(records, 28);
+    const body = computeBodyAnalytics(records, profile);
+    const attribution = computeLagAttribution(records);
+    const sportBreakdown = computeSportBreakdown(records, profile, 28);
+    const readiness = computeDailyReadiness({
+      records,
+      hrvSeries,
+      srpeTrack,
+      sleep: sleepAnalytics,
+      body,
+      healthEvents: [],
+    });
+
+    const mcpPrompt = buildExpertPrompt({
+      protocol: 'daily',
+      mode: 'mcp',
+      includePreviousConstraints: true,
+      requestMcpWriteBack: true,
+      latestRecord: records[records.length - 1]!,
+      latestHrv: hrvSeries[hrvSeries.length - 1]!,
+      readiness,
+      latestSrpe: srpeTrack[srpeTrack.length - 1]!,
+      latestPmc: pmcTrack[pmcTrack.length - 1]!,
+      zones,
+      sleep: sleepAnalytics,
+      body,
+      sportBreakdown,
+      recentReviews: reviews,
+      activeExperiments: experiments,
+      records,
+      hrvSeries,
+      srpeTrack,
+      pmcTrack,
+      attribution,
+    });
+    expect(mcpPrompt).not.toContain('≤150 字');
+    expect(mcpPrompt).toContain('每日身體趨勢洞察與動態狀態判讀');
+    expect(mcpPrompt).toContain('get_trends(days=30)');
+    expect(mcpPrompt).toContain('跨模型一致性');
+
+    const manualPrompt = buildExpertPrompt({
+      protocol: 'daily',
+      mode: 'manual',
+      includePreviousConstraints: true,
+      requestMcpWriteBack: false,
+      latestRecord: records[records.length - 1]!,
+      latestHrv: hrvSeries[hrvSeries.length - 1]!,
+      readiness,
+      latestSrpe: srpeTrack[srpeTrack.length - 1]!,
+      latestPmc: pmcTrack[pmcTrack.length - 1]!,
+      zones,
+      sleep: sleepAnalytics,
+      body,
+      sportBreakdown,
+      recentReviews: reviews,
+      activeExperiments: experiments,
+      records,
+      hrvSeries,
+      srpeTrack,
+      pmcTrack,
+      attribution,
+    });
+    expect(manualPrompt).toContain('近 7 天 vs 前 23 天');
+    expect(manualPrompt).toContain('最佳 5 日 vs 最差 5 日恢復對照');
+    expect(manualPrompt).toContain('行為關聯矩陣');
   });
 });

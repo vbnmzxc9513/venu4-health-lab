@@ -4,7 +4,7 @@ import type {
   HrvDayAnalysis,
   QuadrantCode,
 } from '../types.js';
-import { isEffectiveBaselineExcluded, isEffectiveValidNight } from '../merge.js';
+import { isEffectiveBaselineExcluded, isEffectiveValidNight, shiftIsoDate } from '../merge.js';
 
 export function toLnRmssd(ms: number): number {
   if (ms <= 0) throw new Error('rMSSD must be positive');
@@ -115,12 +115,14 @@ export function computeHrvSeries(records: DailyVaultRecord[]): HrvDayAnalysis[] 
     const todayLn = isValidToday && g.hrvNightMs !== null ? toLnRmssd(g.hrvNightMs) : null;
     const todayRhr = validToday ? g.restingHr : null;
 
-    // 60-day historical baseline window (strictly excluding invalid nights and health-excluded days)
+    // 60-day historical baseline window (strictly excluding invalid nights, health-excluded days, and dates > 59d prior)
+    const cutoff60 = shiftIsoDate(rec.date, -59);
     const window60Start = Math.max(0, i - 59);
     const validLn60: number[] = [];
     const validRhr60: number[] = [];
     for (let j = window60Start; j <= i; j++) {
       const r = sorted[j]!;
+      if (r.date < cutoff60) continue;
       if (!isEffectiveValidNight(r) || isEffectiveBaselineExcluded(r)) continue;
       if (r.garmin.hrvNightMs !== null && r.garmin.hrvNightMs > 0) {
         validLn60.push(toLnRmssd(r.garmin.hrvNightMs));
@@ -131,10 +133,12 @@ export function computeHrvSeries(records: DailyVaultRecord[]): HrvDayAnalysis[] 
     }
 
     // 7-day rolling window for rolling mean & ln(rMSSD) CV%
+    const cutoff7 = shiftIsoDate(rec.date, -6);
     const window7Start = Math.max(0, i - 6);
     const validLn7: number[] = [];
     for (let j = window7Start; j <= i; j++) {
       const r = sorted[j]!;
+      if (r.date < cutoff7) continue;
       if (!isEffectiveValidNight(r)) continue;
       if (r.garmin.hrvNightMs !== null && r.garmin.hrvNightMs > 0) {
         validLn7.push(toLnRmssd(r.garmin.hrvNightMs));

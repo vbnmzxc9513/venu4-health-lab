@@ -1,5 +1,6 @@
 import {
   createEmptyDailyMetrics,
+  generateDemoDataset,
   isEffectiveBaselineExcluded,
   isEffectiveValidNight,
 } from '@venu4/shared';
@@ -692,5 +693,226 @@ describe('v0.4.0 Architecture Hardening: Failure Injection, Multi-Source Merge, 
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('v0.15.0: parseGarminActivity converts Venu 4 units safely and extracts exercise sets', async () => {
+    const { parseGarminActivity } = await import('../src/garmin.js');
+    const run = parseGarminActivity({
+      activityId: 99001,
+      activityName: '河濱晨跑',
+      startTimeLocal: '2026-12-10 06:30:00',
+      activityType: { typeKey: 'running' },
+      duration: 2400,
+      movingDuration: 2340,
+      distance: 8000,
+      averageHR: 148,
+      maxHR: 168,
+      calories: 510,
+      averageSpeed: 3.3333, // m/s -> ~12.0 km/h
+      maxSpeed: 4.5, // m/s -> 16.2 km/h
+      elevationGain: 42,
+      elevationLoss: 40,
+      averageRunningCadenceInStepsPerMinute: 89, // single-foot -> doubled to 178 spm
+      avgStrideLength: 1.12, // meters -> 112 cm
+      avgPower: 265,
+      avgGroundContactTime: 242,
+      avgVerticalOscillation: 82, // mm -> 8.2 cm
+      activityTrainingLoad: 96,
+      differenceBodyBattery: -18,
+      waterEstimated: 420,
+      locationName: 'Taipei',
+      hrTimeInZone_1: 180,
+      hrTimeInZone_2: 1440,
+      hrTimeInZone_3: 600,
+      hrTimeInZone_4: 180,
+      hrTimeInZone_5: 0,
+    });
+    expect(run).not.toBeNull();
+    expect(run!.rawActivityType).toBe('running');
+    expect(run!.avgSpeedKmh).toBeCloseTo(12.0, 1);
+    expect(run!.maxSpeedKmh).toBeCloseTo(16.2, 1);
+    expect(run!.avgCadence).toBe(178);
+    expect(run!.avgStrideLengthCm).toBe(112);
+    expect(run!.avgPowerW).toBe(265);
+    expect(run!.avgGroundContactTimeMs).toBe(242);
+    expect(run!.avgVerticalOscillationCm).toBeCloseTo(8.2, 1);
+    expect(run!.activityTrainingLoad).toBe(96);
+    expect(run!.bodyBatteryDelta).toBe(-18);
+    expect(run!.waterEstimatedMl).toBe(420);
+    expect(run!.locationName).toBe('Taipei');
+
+    const strength = parseGarminActivity({
+      activityId: 99002,
+      activityName: '下肢力量',
+      startTimeLocal: '2026-12-11 19:00:00',
+      activityType: { typeKey: 'strength_training' },
+      duration: 3000,
+      averageHR: 118,
+      maxHR: 145,
+      calories: 320,
+      summarizedExerciseSets: [
+        { category: 'SQUAT', subCategory: 'BARBELL_BACK_SQUAT', sets: 4, reps: 24, maxWeight: 100000, volume: 2160000 },
+      ],
+    });
+    expect(strength).not.toBeNull();
+    expect(strength!.rawActivityType).toBe('strength_training');
+    expect(strength!.exerciseSetsSummary).toHaveLength(1);
+    expect(strength!.exerciseSetsSummary![0]!.maxWeightKg).toBe(100);
+    expect(strength!.exerciseSetsSummary![0]!.volumeKg).toBe(2160);
+    expect(strength!.totalSets).toBe(4);
+    expect(strength!.totalReps).toBe(24);
+  });
+
+  it('v0.15.0: extractDaytimeRestRecharge handles Layer 1 Garmin naps and Layer 2 BB+Stress+HR inference', async () => {
+    const { extractDaytimeRestRecharge } = await import('../src/garmin.js');
+
+    // Layer 1: Garmin native dailyNapDTOS
+    const layer1 = extractDaytimeRestRecharge({
+      date: '2026-12-14',
+      sleepResp: null,
+      dto: {
+        napTimeSeconds: 1800,
+        dailyNapDTOS: [
+          {
+            napTimeSec: 1800,
+            napStartTimestampLocal: '2026-12-14T13:15:00',
+            napEndTimestampLocal: '2026-12-14T13:45:00',
+            napFeedbackBodyBatteryChange: 8,
+          },
+        ],
+      },
+      bbDay: null,
+      stressResp: null,
+      hrResp: null,
+      rhr: 50,
+      waketimeMinFromMidnight: 420,
+      workouts: [],
+    });
+    expect(layer1.napMinutes).toBe(30);
+    expect(layer1.daytimeRestRecharge?.confidence).toBe('confirmed_nap');
+    expect(layer1.daytimeRestRecharge?.bbGain).toBe(8);
+    expect(layer1.daytimeRestRecharge?.lateNapWarning).toBe(false);
+
+    // Layer 2: Garmin missed nap (napTimeSeconds: 0), but BB rises +8 during 15:40-16:10 local with stress 14 & low HR -> lateNapWarning=true
+    const tzOffsetMs = 8 * 3600_000;
+    const sleepEndLocalMs = Date.UTC(2026, 11, 15, 7, 0, 0);
+    const sleepEndGmtMs = sleepEndLocalMs - tzOffsetMs;
+    const makeGmt = (localHour: number, localMin: number) =>
+      Date.UTC(2026, 11, 15, localHour, localMin, 0) - tzOffsetMs;
+
+    const bbPoints: Array<[number, number]> = [];
+    const stressPoints: Array<[number, number]> = [];
+    const hrPoints: Array<[number, number]> = [];
+    for (let m = 0; m <= 30; m += 3) {
+      const ts = makeGmt(15, 40 + m);
+      bbPoints.push([ts, 42 + Math.round((m / 30) * 8)]);
+      stressPoints.push([ts, 14]);
+      hrPoints.push([ts, 54]);
+    }
+    const layer2 = extractDaytimeRestRecharge({
+      date: '2026-12-15',
+      sleepResp: null,
+      dto: {
+        napTimeSeconds: 0,
+        sleepEndTimestampGMT: sleepEndGmtMs,
+        sleepEndTimestampLocal: sleepEndLocalMs,
+      },
+      bbDay: { bodyBatteryValuesArray: bbPoints },
+      stressResp: { stressValuesArray: stressPoints },
+      hrResp: { heartRateValues: hrPoints },
+      rhr: 50,
+      waketimeMinFromMidnight: 420,
+      workouts: [],
+    });
+    expect(layer2.napMinutes).toBe(0);
+    expect(layer2.daytimeRestRecharge).not.toBeNull();
+    expect(layer2.daytimeRestRecharge!.totalMinutes).toBeGreaterThanOrEqual(24);
+    expect(layer2.daytimeRestRecharge!.bbGain).toBeGreaterThanOrEqual(6);
+    expect(layer2.daytimeRestRecharge!.segments[0]!.source).toBe('bb_stress_inferred');
+    expect(layer2.daytimeRestRecharge!.lateNapWarning).toBe(true);
+  });
+
+  it('v0.15.0: VaultService.upsertGarminActivities preserves HRV/sleep and defers Drive sync over >3 months', async () => {
+    const repo = new InMemoryVaultRepository();
+    const svc = new VaultService(repo);
+    const seed = generateDemoDataset(10);
+    await svc.upsertGarminMetrics(seed.records.map((r) => r.garmin));
+    const latest = seed.records[seed.records.length - 1]!;
+    const origHrv = latest.garmin.hrvNightMs;
+
+    const result = await svc.upsertGarminActivities(
+      {
+        [latest.date]: [
+          {
+            id: 'act-today-1',
+            date: latest.date,
+            name: 'Niseko 單板滑雪',
+            type: 'other',
+            rawActivityType: 'resort_snowboarding',
+            isAerobicEndurance: false,
+            durationMinutes: 180,
+            distanceMeters: 18000,
+            avgHr: 108,
+            maxHr: 152,
+            activeCalories: 950,
+            locationName: 'Niseko',
+          },
+        ],
+        '2026-02-10': [
+          {
+            id: 'act-hist-1',
+            date: '2026-02-10',
+            name: '跑步機慢跑',
+            type: 'running',
+            rawActivityType: 'treadmill_running',
+            isAerobicEndurance: true,
+            durationMinutes: 40,
+            distanceMeters: 6500,
+            avgHr: 142,
+          },
+        ],
+        '2026-05-15': [
+          {
+            id: 'act-hist-2',
+            date: '2026-05-15',
+            name: '羽球雙打',
+            type: 'badminton',
+            rawActivityType: 'badminton',
+            isAerobicEndurance: false,
+            durationMinutes: 90,
+            avgHr: 138,
+          },
+        ],
+        '2026-08-20': [
+          {
+            id: 'act-hist-3',
+            date: '2026-08-20',
+            name: '網球',
+            type: 'other',
+            rawActivityType: 'tennis',
+            isAerobicEndurance: false,
+            durationMinutes: 75,
+            avgHr: 134,
+          },
+        ],
+      },
+      '2026-01-01'
+    );
+
+    expect(result.driveSyncDeferred).toBe(true);
+    expect(result.months.length).toBeGreaterThanOrEqual(4);
+    const bundle = await svc.computeDashboardBundle();
+    expect(bundle.syncStatus.activityCoverageStartDate).toBe('2026-01-01');
+    expect(bundle.syncStatus.lastActivitySyncAt).toBeTruthy();
+
+    // Existing day HRV untouched
+    const latestRec = bundle.records.find((r) => r.date === latest.date)!;
+    expect(latestRec.garmin.hrvNightMs).toBe(origHrv);
+    expect(latestRec.garmin.workouts.some((w) => w.id === 'act-today-1')).toBe(true);
+
+    // Historical activity-only day marked validNight=false & baselineExcluded=true
+    const histRec = bundle.records.find((r) => r.date === '2026-02-10')!;
+    expect(histRec.garmin.dataQuality.validNight).toBe(false);
+    expect(histRec.garmin.dataQuality.baselineExcluded).toBe(true);
   });
 });

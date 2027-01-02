@@ -710,6 +710,48 @@ export async function runChunkedBackfill(
   return { totalUpdated, chunksCompleted: chunks.length };
 }
 
+/**
+ * Fast lightweight Garmin activity-only backfill (up to 365 days in a single 2-4s API call).
+ * Preserves all existing HRV/sleep/stress/dayFlags and queues Google Drive backup asynchronously.
+ */
+export async function syncGarminActivities(days = 365): Promise<{
+  localDemo: boolean;
+  start?: string;
+  end?: string;
+  activitiesFetched: number;
+  daysTouched: number;
+  monthsTouched: number;
+  driveSyncQueued: boolean;
+}> {
+  const res = await postRemote<{
+    synced: boolean;
+    start: string;
+    end: string;
+    activitiesFetched: number;
+    daysTouched: number;
+    monthsTouched: number;
+    driveSyncQueued: boolean;
+  }>('/api/sync/activities', { days: Math.max(1, Math.min(365, Math.round(days))) });
+  if (res.localDemo) {
+    return {
+      localDemo: true,
+      activitiesFetched: 0,
+      daysTouched: 0,
+      monthsTouched: 0,
+      driveSyncQueued: false,
+    };
+  }
+  return {
+    localDemo: false,
+    start: res.data.start,
+    end: res.data.end,
+    activitiesFetched: res.data.activitiesFetched ?? 0,
+    daysTouched: res.data.daysTouched ?? 0,
+    monthsTouched: res.data.monthsTouched ?? 0,
+    driveSyncQueued: Boolean(res.data.driveSyncQueued),
+  };
+}
+
 export async function ingestHealthConnectRecords(
   records: HealthConnectDailyPayload[]
 ): Promise<{ mode: 'cloud' | 'local_device'; updated: number }> {

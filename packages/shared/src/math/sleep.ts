@@ -1,5 +1,5 @@
 import type { DailyVaultRecord } from '../types.js';
-import { isEffectiveValidNight } from '../merge.js';
+import { isEffectiveValidNight, shiftIsoDate } from '../merge.js';
 import { mean, sampleSd } from './hrv.js';
 
 export interface SleepAnalyticsSummary {
@@ -11,6 +11,10 @@ export interface SleepAnalyticsSummary {
     socialJetlagMinutes: number | null;
     avgNightStress14d: number | null;
     avgBbChargeRatePerHr14d: number | null;
+    /** Daytime nap summary over last 14 calendar days */
+    napDays14d?: number;
+    totalNapMinutes14d?: number;
+    avgNapMinutesWhenNapped14d?: number | null;
     nadirMode: 'degraded_summary_only';
   };
   /** Tier-2 optical staging reference only (60-72% agreement vs PSG) */
@@ -54,7 +58,9 @@ export function computeSleepAnalytics(
   targetMinutes = 450
 ): SleepAnalyticsSummary {
   const sorted = [...records].sort((a, b) => a.date.localeCompare(b.date));
-  const last14 = sorted.slice(-14);
+  const latestDate = sorted[sorted.length - 1]?.date;
+  const cutoff14 = latestDate ? shiftIsoDate(latestDate, -13) : '';
+  const last14 = latestDate ? sorted.filter((r) => r.date >= cutoff14) : [];
 
   const tstList: number[] = [];
   const midSleeps: number[] = [];
@@ -64,9 +70,13 @@ export function computeSleepAnalytics(
   const bbRates: number[] = [];
   const deepPcts: number[] = [];
   const remPcts: number[] = [];
+  const napList: number[] = [];
 
   for (const rec of last14) {
     const s = rec.garmin.sleep;
+    if (typeof s.napMinutes === 'number' && s.napMinutes > 0) {
+      napList.push(s.napMinutes);
+    }
     if (isEffectiveValidNight(rec) && s.totalMinutes !== null && s.totalMinutes > 0) {
       tstList.push(s.totalMinutes);
       if (s.midSleepMinFromMidnight !== null) {
@@ -99,6 +109,8 @@ export function computeSleepAnalytics(
       ? Math.round(Math.abs(mean(weekendMidSleeps) - mean(weekdayMidSleeps)))
       : null;
 
+  const totalNapMinutes14d = Math.round(napList.reduce((a, b) => a + b, 0));
+
   return {
     tier1: {
       avgTstMinutes14d: tstList.length ? Math.round(mean(tstList)) : null,
@@ -107,6 +119,9 @@ export function computeSleepAnalytics(
       socialJetlagMinutes,
       avgNightStress14d: nightStresses.length ? Math.round(mean(nightStresses) * 10) / 10 : null,
       avgBbChargeRatePerHr14d: bbRates.length ? Math.round(mean(bbRates) * 10) / 10 : null,
+      napDays14d: napList.length,
+      totalNapMinutes14d,
+      avgNapMinutesWhenNapped14d: napList.length > 0 ? Math.round(mean(napList)) : null,
       nadirMode: 'degraded_summary_only',
     },
     tier2Reference: {

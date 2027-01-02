@@ -1,4 +1,11 @@
-import { createEmptyDailyMetrics, type DailyGarminMetrics, type WorkoutSummary } from '@venu4/shared';
+import {
+  createEmptyDailyMetrics,
+  type DailyGarminMetrics,
+  type DaytimeRestRecharge,
+  type DaytimeRestSegment,
+  type ExerciseSetSummary,
+  type WorkoutSummary,
+} from '@venu4/shared';
 import type { VaultKvStore } from './kv.js';
 
 interface CachedBearer {
@@ -54,6 +61,12 @@ export interface SleepTimingResult {
 export interface GarminRangeFetchResult {
   metrics: DailyGarminMetrics[];
   rawByDate: Record<string, Record<string, unknown>>;
+  endpointErrors: string[];
+}
+
+export interface GarminActivityRangeResult {
+  workoutsByDate: Record<string, WorkoutSummary[]>;
+  activitiesFetched: number;
   endpointErrors: string[];
 }
 
@@ -222,6 +235,661 @@ export function extractBodyBatterySeriesStats(
   }
 
   return { latestVal, latestTsMs, maxVal, minVal };
+}
+
+function parseExerciseSetsSummary(rawSets: unknown): {
+  summary: ExerciseSetSummary[] | undefined;
+  totalVolumeKg: number | undefined;
+} {
+  if (!Array.isArray(rawSets) || rawSets.length === 0) {
+    return { summary: undefined, totalVolumeKg: undefined };
+  }
+  const byKey = new Map<string, ExerciseSetSummary>();
+  for (const item of rawSets) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const category = String(obj.category ?? obj.exerciseCategory ?? '').trim();
+    if (!category) continue;
+    const subRaw = String(obj.subCategory ?? obj.exerciseName ?? '').trim();
+    const subCategory = subRaw && subRaw !== category ? subRaw : undefined;
+    const sets = Math.max(0, Math.round(asNullableNumber(obj.sets) ?? 0));
+    const reps = Math.max(0, Math.round(asNullableNumber(obj.reps) ?? 0));
+    if (sets === 0 && reps === 0) continue;
+
+    // Garmin returns maxWeight & volume in grams (e.g. 60000 = 60kg, 1800000 = 1800kg)
+    const rawMaxW = asNullableNumber(obj.maxWeight);
+    const maxWeightWasGrams = rawMaxW !== null && rawMaxW > 500;
+    const maxWeightKg =
+      rawMaxW !== null && rawMaxW > 0
+        ? Math.round((maxWeightWasGrams ? rawMaxW / 1000 : rawMaxW) * 10) / 10
+        : undefined;
+
+    const rawVol = asNullableNumber(obj.volume);
+    const volWasGrams = rawVol !== null && (maxWeightWasGrams || rawVol >= 10000);
+    const volumeKg =
+      rawVol !== null && rawVol > 0
+        ? Math.round(volWasGrams ? rawVol / 1000 : rawVol)
+        : undefined;
+
+    const key = `${category}::${subCategory ?? ''}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.sets += sets;
+      existing.reps += reps;
+      if (maxWeightKg !== undefined) {
+        existing.maxWeightKg =
+          existing.maxWeightKg !== undefined ? Math.max(existing.maxWeightKg, maxWeightKg) : maxWeightKg;
+      }
+      if (volumeKg !== undefined) {
+        existing.volumeKg = (existing.volumeKg ?? 0) + volumeKg;
+      }
+    } else {
+      byKey.set(key, { category, subCategory, sets, reps, maxWeightKg, volumeKg });
+    }
+  }
+
+  const list = [...byKey.values()].sort((a, b) => b.sets - a.sets).slice(0, 15);
+  if (list.length === 0) return { summary: undefined, totalVolumeKg: undefined };
+  const totalVol = list.reduce((s, e) => s + (e.volumeKg ?? 0), 0);
+  return {
+    summary: list,
+    totalVolumeKg: totalVol > 0 ? Math.round(totalVol) : undefined,
+  };
+}
+
+/**
+ * Parses a raw Garmin Connect activity JSON object into a rich WorkoutSummary with
+ * safe unit conversions (speed m/s->km/h, stride m/cm->cm, running cadence single->double spm,
+ * exercise set weights grams->kg, vertical oscillation mm->cm).
+ */
+export function parseGarminActivity(a: Record<string, unknown>): WorkoutSummary | null {
+  const startLocal = String(a.startTimeLocal ?? '');
+  const date = startLocal.slice(0, 10);
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+
+  const typeKey = String(
+    (a.activityType as { typeKey?: string } | undefined)?.typeKey ?? 'other'
+  )
+    .trim()
+    .toLowerCase();
+
+  const mappedType: WorkoutSummary['type'] = typeKey.includes('run')
+    ? 'running'
+    : typeKey.includes('badminton') ||
+        typeKey.includes('racket') ||
+        typeKey.includes('racquet') ||
+        typeKey.includes('tennis') ||
+        typeKey.includes('squash') ||
+        typeKey.includes('pickleball')
+      ? 'badminton'
+      : typeKey.includes('cycl') || typeKey.includes('bik') || typeKey.includes('virtual_ride')
+        ? 'cycling'
+        : typeKey.includes('swim')
+          ? 'swimming'
+          : typeKey.includes('strength') || typeKey.includes('weight')
+            ? 'strength'
+            : typeKey.includes('walk')
+              ? 'walking'
+              : typeKey.includes('hiit')
+                ? 'hiit'
+                : 'other';
+
+  const durationSec = Math.max(0, asNullableNumber(a.duration) ?? 0);
+  const movingSec = asNullableNumber(a.movingDuration);
+  const movingDurationMinutes =
+    movingSec !== null && movingSec > 0 ? Math.round(movingSec / 60) : undefined;
+
+  const distanceRaw = asNullableNumber(a.distance);
+  const distanceMeters = distanceRaw !== null && distanceRaw > 0 ? Math.round(distanceRaw) : undefined;
+  const avgPaceSecPerKm =
+    distanceMeters && distanceMeters > 100 && durationSec > 0
+      ? Math.round(durationSec / (distanceMeters / 1000))
+      : undefined;
+
+  // Speed: Garmin sends m/s -> km/h (guard > 0 && < 150)
+  const rawAvgSpeed = asNullableNumber(a.averageSpeed);
+  const avgSpeedKmh =
+    rawAvgSpeed !== null && rawAvgSpeed > 0 && rawAvgSpeed * 3.6 < 150
+      ? Math.round(rawAvgSpeed * 3.6 * 10) / 10
+      : undefined;
+  const rawMaxSpeed = asNullableNumber(a.maxSpeed);
+  const maxSpeedKmh =
+    rawMaxSpeed !== null && rawMaxSpeed > 0 && rawMaxSpeed * 3.6 < 180
+      ? Math.round(rawMaxSpeed * 3.6 * 10) / 10
+      : undefined;
+
+  // Elevation in meters (guard 0..20000)
+  const elevGainRaw = asNullableNumber(a.elevationGain);
+  const elevationGainM =
+    elevGainRaw !== null && elevGainRaw > 0 && elevGainRaw < 20000 ? Math.round(elevGainRaw) : undefined;
+  const elevLossRaw = asNullableNumber(a.elevationLoss);
+  const elevationLossM =
+    elevLossRaw !== null && elevLossRaw > 0 && elevLossRaw < 20000 ? Math.round(elevLossRaw) : undefined;
+  const maxElevRaw = asNullableNumber(a.maxElevation);
+  const maxElevationM =
+    maxElevRaw !== null && maxElevRaw > -500 && maxElevRaw < 10000 ? Math.round(maxElevRaw) : undefined;
+  const minElevRaw = asNullableNumber(a.minElevation);
+  const minElevationM =
+    minElevRaw !== null && minElevRaw > -500 && minElevRaw < 10000 ? Math.round(minElevRaw) : undefined;
+
+  // Cadence by sport modality
+  let avgCadence: number | undefined;
+  let maxCadence: number | undefined;
+  let cadenceUnit: WorkoutSummary['cadenceUnit'];
+  if (mappedType === 'running' || mappedType === 'walking') {
+    const rawC = asNullableNumber(a.averageRunningCadenceInStepsPerMinute) ?? asNullableNumber(a.averageCadence);
+    const rawMaxC = asNullableNumber(a.maxRunningCadenceInStepsPerMinute) ?? asNullableNumber(a.maxDoubleCadence) ?? asNullableNumber(a.maxCadence);
+    if (rawC !== null && rawC > 20 && rawC < 300) {
+      // Some Garmin devices report single-foot cadence (~85-95); normalize running cadence to double-foot spm
+      avgCadence = Math.round(mappedType === 'running' && rawC < 120 ? rawC * 2 : rawC);
+      cadenceUnit = 'spm';
+    }
+    if (rawMaxC !== null && rawMaxC > 20 && rawMaxC < 320) {
+      maxCadence = Math.round(mappedType === 'running' && rawMaxC < 120 ? rawMaxC * 2 : rawMaxC);
+    }
+  } else if (mappedType === 'cycling') {
+    const rawC = asNullableNumber(a.averageBikingCadenceInRevPerMinute) ?? asNullableNumber(a.averageCadence);
+    const rawMaxC = asNullableNumber(a.maxBikingCadenceInRevPerMinute) ?? asNullableNumber(a.maxCadence);
+    if (rawC !== null && rawC > 10 && rawC < 220) {
+      avgCadence = Math.round(rawC);
+      cadenceUnit = 'rpm';
+    }
+    if (rawMaxC !== null && rawMaxC > 10 && rawMaxC < 240) maxCadence = Math.round(rawMaxC);
+  } else if (mappedType === 'swimming') {
+    const rawC = asNullableNumber(a.averageSwimCadenceInStrokesPerMinute) ?? asNullableNumber(a.averageCadence);
+    if (rawC !== null && rawC > 5 && rawC < 120) {
+      avgCadence = Math.round(rawC);
+      cadenceUnit = 'strokes';
+    }
+  }
+
+  // Stride length: handle both cm (e.g. 105.4) and meters (e.g. 1.05)
+  const rawStride = asNullableNumber(a.avgStrideLength);
+  let avgStrideLengthCm: number | undefined;
+  if (rawStride !== null && rawStride > 0) {
+    const cm = rawStride < 4 ? rawStride * 100 : rawStride;
+    if (cm >= 20 && cm <= 350) avgStrideLengthCm = Math.round(cm * 10) / 10;
+  }
+
+  // Power (wrist running power or cycling power)
+  const rawPower = asNullableNumber(a.avgPower) ?? asNullableNumber(a.normPower);
+  const avgPowerW = rawPower !== null && rawPower > 0 && rawPower < 3000 ? Math.round(rawPower) : undefined;
+  const rawMaxPower = asNullableNumber(a.maxPower);
+  const maxPowerW =
+    rawMaxPower !== null && rawMaxPower > 0 && rawMaxPower < 4000 ? Math.round(rawMaxPower) : undefined;
+
+  // Running dynamics (GCT ms, vertical oscillation cm)
+  const rawGct = asNullableNumber(a.avgGroundContactTime);
+  const avgGroundContactTimeMs =
+    rawGct !== null && rawGct >= 100 && rawGct <= 600 ? Math.round(rawGct) : undefined;
+  const rawVo = asNullableNumber(a.avgVerticalOscillation);
+  let avgVerticalOscillationCm: number | undefined;
+  if (rawVo !== null && rawVo > 0) {
+    const cm = rawVo > 25 && rawVo <= 250 ? rawVo / 10 : rawVo;
+    if (cm >= 2 && cm <= 25) avgVerticalOscillationCm = Math.round(cm * 10) / 10;
+  }
+
+  const rawEpocLoad = asNullableNumber(a.activityTrainingLoad);
+  const activityTrainingLoad =
+    rawEpocLoad !== null && rawEpocLoad > 0 && rawEpocLoad < 2000
+      ? Math.round(rawEpocLoad * 10) / 10
+      : undefined;
+
+  const rawBbDiff = asNullableNumber(a.differenceBodyBattery);
+  const bodyBatteryDelta =
+    rawBbDiff !== null && rawBbDiff !== 0 && rawBbDiff >= -100 && rawBbDiff <= 100
+      ? Math.round(rawBbDiff)
+      : undefined;
+
+  const rawVo2 = asNullableNumber(a.vO2MaxValue);
+  const vo2MaxValue =
+    rawVo2 !== null && rawVo2 >= 15 && rawVo2 <= 95 ? Math.round(rawVo2 * 10) / 10 : undefined;
+
+  const aerobicTe = asNullableNumber(a.aerobicTrainingEffect) ?? undefined;
+  const anaerobicTe = asNullableNumber(a.anaerobicTrainingEffect) ?? undefined;
+  const trainingEffectLabel =
+    typeof a.trainingEffectLabel === 'string' && a.trainingEffectLabel.trim()
+      ? a.trainingEffectLabel.trim()
+      : undefined;
+
+  const rawLaps = asNullableNumber(a.lapCount) ?? asNullableNumber(a.numLaps);
+  const lapCount = rawLaps !== null && rawLaps > 0 && rawLaps < 1000 ? Math.round(rawLaps) : undefined;
+
+  const rawWater = asNullableNumber(a.waterEstimated);
+  const waterEstimatedMl =
+    rawWater !== null && rawWater > 0 && rawWater < 15000 ? Math.round(rawWater) : undefined;
+
+  const locationName =
+    typeof a.locationName === 'string' && a.locationName.trim() ? a.locationName.trim() : undefined;
+
+  const { summary: exerciseSetsSummary, totalVolumeKg } = parseExerciseSetsSummary(a.summarizedExerciseSets);
+
+  const totalSetsRaw = asNullableNumber(a.totalSets) ?? asNullableNumber(a.activeSets);
+  const derivedSets = exerciseSetsSummary?.reduce((s, e) => s + e.sets, 0) ?? 0;
+  const totalSets =
+    totalSetsRaw !== null && totalSetsRaw > 0
+      ? Math.round(totalSetsRaw)
+      : derivedSets > 0
+        ? derivedSets
+        : undefined;
+  const totalRepsRaw = asNullableNumber(a.totalReps);
+  const derivedReps = exerciseSetsSummary?.reduce((s, e) => s + e.reps, 0) ?? 0;
+  const totalReps =
+    totalRepsRaw !== null && totalRepsRaw > 0
+      ? Math.round(totalRepsRaw)
+      : derivedReps > 0
+        ? derivedReps
+        : undefined;
+
+  const avgHrRaw = asNullableNumber(a.averageHR);
+  const maxHrRaw = asNullableNumber(a.maxHR);
+  const calRaw = asNullableNumber(a.calories);
+  const stepsRaw = asNullableNumber(a.steps);
+
+  return {
+    id: String(a.activityId ?? `${date}-${Math.random().toString(36).slice(2, 7)}`),
+    date,
+    startTimeLocal: startLocal || undefined,
+    name: String(a.activityName ?? mappedType),
+    type: mappedType,
+    rawActivityType: typeKey || undefined,
+    isAerobicEndurance: mappedType === 'running' || mappedType === 'cycling' || mappedType === 'swimming',
+    durationMinutes: Math.round(durationSec / 60),
+    movingDurationMinutes,
+    distanceMeters,
+    avgPaceSecPerKm,
+    avgSpeedKmh,
+    maxSpeedKmh,
+    elevationGainM,
+    elevationLossM,
+    maxElevationM,
+    minElevationM,
+    avgHr: avgHrRaw && avgHrRaw > 0 ? Math.round(avgHrRaw) : undefined,
+    maxHr: maxHrRaw && maxHrRaw > 0 ? Math.round(maxHrRaw) : undefined,
+    activeCalories: calRaw && calRaw > 0 ? Math.round(calRaw) : undefined,
+    steps: stepsRaw && stepsRaw > 0 ? Math.round(stepsRaw) : undefined,
+    avgCadence,
+    maxCadence,
+    cadenceUnit,
+    avgStrideLengthCm,
+    avgPowerW,
+    maxPowerW,
+    avgGroundContactTimeMs,
+    avgVerticalOscillationCm,
+    activityTrainingLoad,
+    bodyBatteryDelta,
+    vo2MaxValue,
+    aerobicTe: aerobicTe !== undefined && aerobicTe > 0 ? Math.round(aerobicTe * 10) / 10 : undefined,
+    anaerobicTe: anaerobicTe !== undefined && anaerobicTe > 0 ? Math.round(anaerobicTe * 10) / 10 : undefined,
+    trainingEffectLabel,
+    lapCount,
+    waterEstimatedMl,
+    locationName,
+    totalSets,
+    totalReps,
+    volumeLoadKg: totalVolumeKg,
+    exerciseSetsSummary,
+    hrZoneSeconds:
+      a.hrTimeInZone_1 !== undefined
+        ? [
+            Number(a.hrTimeInZone_1 ?? 0),
+            Number(a.hrTimeInZone_2 ?? 0),
+            Number(a.hrTimeInZone_3 ?? 0),
+            Number(a.hrTimeInZone_4 ?? 0),
+            Number(a.hrTimeInZone_5 ?? 0),
+          ]
+        : undefined,
+  };
+}
+
+function medianOf(arr: number[]): number {
+  if (arr.length === 0) return 0;
+  const sorted = [...arr].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
+}
+
+function normalizeEpochMs(val: unknown): number | null {
+  const n = asNullableNumber(val);
+  if (n === null || n <= 1e8) return null;
+  return n < 1e11 ? Math.round(n * 1000) : Math.round(n);
+}
+
+/**
+ * Zero-extra-API daytime nap & passive parasympathetic recharge detector:
+ * - Layer 1 (`garmin_nap`): extracts Garmin native `napTimeSeconds`, `dailyNapDTOS`, and BB `NAP` events.
+ * - Layer 2 (`bb_stress_inferred`): when Garmin misses a short nap or deep rest, scans already-fetched
+ *   3-min `bodyBatteryValuesArray`, `stressValuesArray`, and `heartRateValues` during the daytime waking window
+ *   (strictly timezone-aligned and excluding workouts) to detect genuine parasympathetic recharge segments.
+ * NEVER pollutes overnight `validNight`, 60d HRV baseline, or Tier-1 asymmetric sleep debt.
+ */
+export function extractDaytimeRestRecharge(params: {
+  date: string;
+  sleepResp: Record<string, unknown> | null | undefined;
+  dto: Record<string, unknown>;
+  bbDay: Record<string, unknown> | null | undefined;
+  stressResp: Record<string, unknown> | null | undefined;
+  hrResp: Record<string, unknown> | null | undefined;
+  rhr: number | null;
+  waketimeMinFromMidnight: number | null;
+  workouts: WorkoutSummary[];
+  defaultTzOffsetMinutes?: number;
+}): { napMinutes: number | null; daytimeRestRecharge: DaytimeRestRecharge | null } {
+  const {
+    date,
+    sleepResp,
+    dto,
+    bbDay,
+    stressResp,
+    hrResp,
+    rhr,
+    waketimeMinFromMidnight,
+    workouts,
+    defaultTzOffsetMinutes = 480, // Asia/Taipei default UTC+8
+  } = params;
+
+  // Resolve GMT -> Local offset safely (prefer exact Garmin local-vs-GMT sleep timestamp delta)
+  const sleepEndGmtMs = normalizeEpochMs(dto.sleepEndTimestampGMT);
+  const sleepEndLocalMs = normalizeEpochMs(dto.sleepEndTimestampLocal);
+  const localOffsetMs =
+    sleepEndGmtMs !== null && sleepEndLocalMs !== null
+      ? sleepEndLocalMs - sleepEndGmtMs
+      : defaultTzOffsetMinutes * 60_000;
+
+  const toLocalMinOfDay = (gmtMs: number): number => {
+    const localDt = new Date(gmtMs + localOffsetMs);
+    return localDt.getUTCHours() * 60 + localDt.getUTCMinutes();
+  };
+
+  // Layer 1: Garmin native confirmed naps (napTimeSeconds + dailyNapDTOS + BB NAP events)
+  const rawNapMinutes =
+    secondsToNullableMinutes(dto.napTimeSeconds) ??
+    secondsToNullableMinutes(sleepResp?.napTimeSeconds);
+  const confirmedSegments: DaytimeRestSegment[] = [];
+
+  const napDtos = (
+    Array.isArray(dto.dailyNapDTOS)
+      ? dto.dailyNapDTOS
+      : Array.isArray(sleepResp?.dailyNapDTOS)
+        ? sleepResp?.dailyNapDTOS
+        : []
+  ) as Array<Record<string, unknown>>;
+
+  for (const nd of napDtos) {
+    const sec = asNullableNumber(nd.napTimeSec) ?? asNullableNumber(nd.durationInSeconds);
+    const durMin = sec !== null && sec >= 60 ? Math.round(sec / 60) : 0;
+    if (durMin < 5) continue;
+    const sMin = parseClockMinutes(nd.napStartTimestampLocal as number | string | undefined) ?? 13 * 60;
+    const eMin =
+      parseClockMinutes(nd.napEndTimestampLocal as number | string | undefined) ?? Math.min(1439, sMin + durMin);
+    const bbGain = Math.max(0, Math.round(asNullableNumber(nd.napFeedbackBodyBatteryChange) ?? asNullableNumber(nd.bodyBatteryChange) ?? 0));
+    confirmedSegments.push({
+      startMinFromMidnight: sMin,
+      endMinFromMidnight: eMin,
+      durationMinutes: durMin,
+      bbGain,
+      avgStress: null,
+      source: 'garmin_nap',
+    });
+  }
+
+  const bbEvents = (Array.isArray(bbDay?.bodyBatteryActivityEventList)
+    ? bbDay?.bodyBatteryActivityEventList
+    : []) as Array<Record<string, unknown>>;
+  for (const ev of bbEvents) {
+    const evType = String(ev.eventType ?? '').toUpperCase();
+    if (evType !== 'NAP') continue;
+    const durSec = asNullableNumber(ev.durationInMilliseconds)
+      ? Number(ev.durationInMilliseconds) / 1000
+      : asNullableNumber(ev.durationInSeconds);
+    const durMin = durSec !== null && durSec >= 300 ? Math.round(durSec / 60) : 0;
+    if (durMin < 5) continue;
+    const sMin = parseClockMinutes(ev.eventStartTimeGmt as string | number | undefined) ?? 13 * 60;
+    const alreadyCovered = confirmedSegments.some(
+      (s) => Math.abs(s.startMinFromMidnight - sMin) <= 30 && Math.abs(s.durationMinutes - durMin) <= 15
+    );
+    if (!alreadyCovered) {
+      confirmedSegments.push({
+        startMinFromMidnight: sMin,
+        endMinFromMidnight: Math.min(1439, sMin + durMin),
+        durationMinutes: durMin,
+        bbGain: Math.max(0, Math.round(asNullableNumber(ev.bodyBatteryImpact) ?? 0)),
+        avgStress: null,
+        source: 'garmin_nap',
+      });
+    }
+  }
+
+  const segSumMin = confirmedSegments.reduce((s, seg) => s + seg.durationMinutes, 0);
+  const confirmedNapMinutes = Math.max(rawNapMinutes ?? 0, segSumMin);
+  if (confirmedNapMinutes >= 10) {
+    if (confirmedSegments.length === 0) {
+      confirmedSegments.push({
+        startMinFromMidnight: 13 * 60,
+        endMinFromMidnight: 13 * 60 + confirmedNapMinutes,
+        durationMinutes: confirmedNapMinutes,
+        bbGain: 0,
+        avgStress: null,
+        source: 'garmin_nap',
+      });
+    }
+    const lateNapWarning = confirmedSegments.some(
+      (s) => s.endMinFromMidnight > 15 * 60 + 30 || s.durationMinutes > 45
+    );
+    return {
+      napMinutes: confirmedNapMinutes,
+      daytimeRestRecharge: {
+        totalMinutes: confirmedNapMinutes,
+        bbGain: confirmedSegments.reduce((s, seg) => s + seg.bbGain, 0),
+        confidence: 'confirmed_nap',
+        lateNapWarning,
+        segments: confirmedSegments,
+      },
+    };
+  }
+
+  // Layer 2: Passive daytime rest & parasympathetic recharge inference from BB + Stress + HR
+  const bbRaw = Array.isArray(bbDay?.bodyBatteryValuesArray) ? bbDay.bodyBatteryValuesArray : [];
+  const stressRaw = Array.isArray(stressResp?.stressValuesArray) ? stressResp.stressValuesArray : [];
+  if (bbRaw.length < 6 || stressRaw.length < 6) {
+    return { napMinutes: rawNapMinutes, daytimeRestRecharge: null };
+  }
+
+  // Build 3-minute aligned buckets (key = Math.floor(gmtMs / 180_000))
+  const bbMap = new Map<number, { tsMs: number; val: number }>();
+  for (const entry of bbRaw) {
+    let ts: number | null = null;
+    let val: number | null = null;
+    if (Array.isArray(entry)) {
+      ts = normalizeEpochMs(entry[0]);
+      val = asNullableNumber(entry[1]);
+    } else if (entry && typeof entry === 'object') {
+      const o = entry as Record<string, unknown>;
+      ts = normalizeEpochMs(o.timestampGMT ?? o.timestamp);
+      val = asNullableNumber(o.bodyBatteryLevel ?? o.value);
+    }
+    if (ts !== null && val !== null && val >= 0 && val <= 100) {
+      bbMap.set(Math.floor(ts / 180_000), { tsMs: ts, val });
+    }
+  }
+
+  const stressMap = new Map<number, number>();
+  for (const entry of stressRaw) {
+    if (!Array.isArray(entry)) continue;
+    const ts = normalizeEpochMs(entry[0]);
+    const val = asNullableNumber(entry[1]);
+    if (ts !== null && val !== null) {
+      stressMap.set(Math.floor(ts / 180_000), val);
+    }
+  }
+
+  const hrMap = new Map<number, number[]>();
+  const hrRaw = Array.isArray(hrResp?.heartRateValues) ? hrResp.heartRateValues : [];
+  for (const entry of hrRaw) {
+    if (!Array.isArray(entry)) continue;
+    const ts = normalizeEpochMs(entry[0]);
+    const val = asNullableNumber(entry[1]);
+    if (ts !== null && val !== null && val >= 30 && val <= 220) {
+      const b = Math.floor(ts / 180_000);
+      const arr = hrMap.get(b) ?? [];
+      arr.push(val);
+      hrMap.set(b, arr);
+    }
+  }
+
+  // Daytime waking window in local minutes (wake + 90m .. 20:00, default 10:00..19:30)
+  const dayStartMin =
+    waketimeMinFromMidnight !== null
+      ? Math.max(9 * 60, Math.min(13 * 60, waketimeMinFromMidnight + 90))
+      : 10 * 60;
+  const dayEndMin = 19 * 60 + 30;
+
+  // Build workout exclusion intervals in local minutes
+  const workoutIntervals: Array<[number, number]> = [];
+  for (const w of workouts) {
+    if (w.date !== date) continue;
+    const sMin = parseClockMinutes(w.startTimeLocal);
+    if (sMin !== null) {
+      workoutIntervals.push([sMin - 6, sMin + Math.max(5, w.durationMinutes) + 6]);
+    }
+  }
+  const inWorkout = (localMin: number) =>
+    workoutIntervals.some(([s, e]) => localMin >= s && localMin <= e);
+
+  const buckets = [...bbMap.keys()].sort((a, b) => a - b);
+  const daytimePoints = buckets
+    .map((b) => {
+      const bb = bbMap.get(b)!;
+      const localMin = toLocalMinOfDay(bb.tsMs);
+      const stress = stressMap.get(b) ?? null;
+      const hrs = hrMap.get(b);
+      const hr = hrs && hrs.length > 0 ? Math.round(hrs.reduce((x, y) => x + y, 0) / hrs.length) : null;
+      return { bucket: b, tsMs: bb.tsMs, localMin, bb: bb.val, stress, hr };
+    })
+    .filter((p) => p.localMin >= dayStartMin && p.localMin <= dayEndMin && !inWorkout(p.localMin));
+
+  if (daytimePoints.length < 5) {
+    return { napMinutes: rawNapMinutes, daytimeRestRecharge: null };
+  }
+
+  // Scan contiguous rest runs (stress 1..25, bridging at most 1 missing/noisy 3-min bucket, no BB drop > 2)
+  const inferredSegments: DaytimeRestSegment[] = [];
+  let i = 0;
+  while (i < daytimePoints.length) {
+    const startPt = daytimePoints[i]!;
+    if (startPt.stress === null || startPt.stress < 1 || startPt.stress > 25) {
+      i += 1;
+      continue;
+    }
+
+    let j = i;
+    let consecutiveGaps = 0;
+    const runPts = [startPt];
+    let sharpDrop = false;
+
+    while (j + 1 < daytimePoints.length) {
+      const prev = daytimePoints[j]!;
+      const next = daytimePoints[j + 1]!;
+      const bucketStep = next.bucket - prev.bucket;
+      if (bucketStep > 2) break;
+      if (next.bb - prev.bb < -2) {
+        sharpDrop = true;
+        break;
+      }
+      const isRestStress = next.stress !== null && next.stress >= 1 && next.stress <= 25;
+      if (isRestStress) {
+        consecutiveGaps = 0;
+        runPts.push(next);
+        j += 1;
+      } else if (consecutiveGaps < 1 && next.stress !== -2) {
+        consecutiveGaps += 1;
+        runPts.push(next);
+        j += 1;
+      } else {
+        break;
+      }
+    }
+
+    // Trim trailing non-rest bridge point
+    while (runPts.length > 1) {
+      const tail = runPts[runPts.length - 1]!;
+      if (tail.stress !== null && tail.stress >= 1 && tail.stress <= 25) break;
+      runPts.pop();
+    }
+
+    const first = runPts[0]!;
+    const last = runPts[runPts.length - 1]!;
+    const durMin = Math.round((last.tsMs - first.tsMs) / 60_000) + 3;
+    const bbGain = Math.round(last.bb - first.bb);
+    const validStress = runPts
+      .map((p) => p.stress)
+      .filter((v): v is number => v !== null && v >= 0);
+    const restRatio =
+      validStress.length > 0
+        ? validStress.filter((v) => v >= 1 && v <= 25).length / validStress.length
+        : 0;
+    const medStress = validStress.length > 0 ? medianOf(validStress) : 99;
+
+    // Optional HR corroboration when daily HR samples exist
+    const segHrs = runPts.map((p) => p.hr).filter((v): v is number => v !== null);
+    const medHr = segHrs.length >= 3 ? Math.round(medianOf(segHrs)) : null;
+    const preHrs = daytimePoints
+      .filter((p) => p.localMin >= first.localMin - 30 && p.localMin < first.localMin && p.hr !== null)
+      .map((p) => p.hr!);
+    const preMedHr = preHrs.length >= 3 ? medianOf(preHrs) : null;
+    const hrDrop = medHr !== null && preMedHr !== null ? preMedHr - medHr : null;
+
+    const hrOk =
+      medHr === null ||
+      rhr === null ||
+      medHr <= rhr + 10;
+
+    const minBbReq = durMin >= 20 ? 3 : 2;
+    if (
+      !sharpDrop &&
+      durMin >= 15 &&
+      durMin <= 180 &&
+      bbGain >= minBbReq &&
+      restRatio >= 0.8 &&
+      medStress <= 20 &&
+      hrOk &&
+      (hrDrop === null || hrDrop >= 3)
+    ) {
+      inferredSegments.push({
+        startMinFromMidnight: first.localMin,
+        endMinFromMidnight: Math.min(1439, last.localMin + 3),
+        durationMinutes: durMin,
+        bbGain,
+        avgStress: Math.round(validStress.reduce((a, b) => a + b, 0) / validStress.length),
+        avgHr: medHr,
+        source: 'bb_stress_inferred',
+      });
+    }
+
+    i = Math.max(i + 1, j + 1);
+  }
+
+  if (inferredSegments.length === 0) {
+    return { napMinutes: rawNapMinutes, daytimeRestRecharge: null };
+  }
+
+  const totalMinutes = inferredSegments.reduce((s, seg) => s + seg.durationMinutes, 0);
+  const totalBbGain = inferredSegments.reduce((s, seg) => s + seg.bbGain, 0);
+  const isLikelyNap = inferredSegments.some((s) => s.durationMinutes >= 20 && s.bbGain >= 4);
+  const lateNapWarning = inferredSegments.some(
+    (s) => s.endMinFromMidnight > 15 * 60 + 30 || s.durationMinutes > 45
+  );
+
+  return {
+    napMinutes: rawNapMinutes,
+    daytimeRestRecharge: {
+      totalMinutes,
+      bbGain: totalBbGain,
+      confidence: isLikelyNap ? 'likely_nap_recharge' : 'passive_rest_recharge',
+      lateNapWarning,
+      segments: inferredSegments,
+    },
+  };
 }
 
 export class GarminPersonalApiClient {
@@ -510,11 +1178,15 @@ export class GarminPersonalApiClient {
   private async fetchAllActivities(
     startIso: string,
     endIso: string,
-    errors: string[]
+    errors: string[],
+    opts?: { pageSize?: number; maxPages?: number }
   ): Promise<Array<Record<string, unknown>>> {
     const all: Array<Record<string, unknown>> = [];
-    const pageSize = 50;
-    for (let page = 0; page < 4; page++) {
+    const seenIds = new Set<string>();
+    const pageSize = opts?.pageSize ?? 50;
+    const maxPages = opts?.maxPages ?? 4;
+
+    for (let page = 0; page < maxPages; page++) {
       const startOffset = page * pageSize;
       const batch = await this.getJsonCaptured<unknown>(
         `/activitylist-service/activities/search/activities?startDate=${startIso}&endDate=${endIso}&start=${startOffset}&limit=${pageSize}`,
@@ -527,10 +1199,50 @@ export class GarminPersonalApiClient {
           ? ((batch as { activityList: Array<Record<string, unknown>> }).activityList)
           : [];
       if (list.length === 0) break;
-      all.push(...list);
-      if (list.length < pageSize) break;
+
+      let reachedBeforeStart = false;
+      for (const item of list) {
+        const id = String(item.activityId ?? '');
+        if (id && seenIds.has(id)) continue;
+        if (id) seenIds.add(id);
+        const dt = String(item.startTimeLocal ?? '').slice(0, 10);
+        if (dt && dt < startIso) {
+          reachedBeforeStart = true;
+          continue;
+        }
+        all.push(item);
+      }
+      if (list.length < pageSize || reachedBeforeStart) break;
     }
     return all;
+  }
+
+  /**
+   * Lightweight activity-only sync for long history (up to 365 days in ~2-6 API calls).
+   * Only hits `/activitylist-service/activities/search/activities`, avoiding daily sleep/HR/stress subrequests.
+   */
+  async fetchActivitiesRange(startIso: string, endIso: string): Promise<GarminActivityRangeResult> {
+    const endpointErrors: string[] = [];
+    const actsResp = await this.fetchAllActivities(startIso, endIso, endpointErrors, {
+      pageSize: 100,
+      maxPages: 10,
+    });
+    const workoutsByDate: Record<string, WorkoutSummary[]> = {};
+    let count = 0;
+    for (const a of actsResp) {
+      const w = parseGarminActivity(a);
+      if (!w) continue;
+      if (w.date < startIso || w.date > endIso) continue;
+      const list = workoutsByDate[w.date] ?? [];
+      list.push(w);
+      workoutsByDate[w.date] = list;
+      count += 1;
+    }
+    return {
+      workoutsByDate,
+      activitiesFetched: count,
+      endpointErrors,
+    };
   }
 
   /**
@@ -558,78 +1270,11 @@ export class GarminPersonalApiClient {
     const actsResp = await this.fetchAllActivities(startIso, endIso, endpointErrors);
     const workoutsByDate = new Map<string, WorkoutSummary[]>();
     for (const a of actsResp) {
-      const startLocal = String(a.startTimeLocal ?? '');
-      const date = startLocal.slice(0, 10);
-      if (!date) continue;
-      const typeKey = String(
-        (a.activityType as { typeKey?: string } | undefined)?.typeKey ?? 'other'
-      ).toLowerCase();
-      const mappedType: WorkoutSummary['type'] = typeKey.includes('run')
-        ? 'running'
-        : typeKey.includes('badminton') ||
-            typeKey.includes('racket') ||
-            typeKey.includes('racquet') ||
-            typeKey.includes('tennis') ||
-            typeKey.includes('squash')
-          ? 'badminton'
-          : typeKey.includes('cycl') || typeKey.includes('bik')
-            ? 'cycling'
-            : typeKey.includes('swim')
-              ? 'swimming'
-              : typeKey.includes('strength') || typeKey.includes('weight')
-                ? 'strength'
-                : typeKey.includes('walk')
-                  ? 'walking'
-                  : typeKey.includes('hiit')
-                    ? 'hiit'
-                    : 'other';
-
-      const durationSec = Number(a.duration ?? 0);
-      const distanceMeters =
-        a.distance !== undefined && Number(a.distance) > 0 ? Math.round(Number(a.distance)) : undefined;
-      const avgPaceSecPerKm =
-        distanceMeters && distanceMeters > 100 && durationSec > 0
-          ? Math.round(durationSec / (distanceMeters / 1000))
-          : undefined;
-      const aerobicTe = asNullableNumber(a.aerobicTrainingEffect) ?? undefined;
-      const anaerobicTe = asNullableNumber(a.anaerobicTrainingEffect) ?? undefined;
-      const totalSets =
-        a.totalSets !== undefined && Number(a.totalSets) > 0 ? Math.round(Number(a.totalSets)) : undefined;
-      const totalReps =
-        a.totalReps !== undefined && Number(a.totalReps) > 0 ? Math.round(Number(a.totalReps)) : undefined;
-
-      const w: WorkoutSummary = {
-        id: String(a.activityId ?? `${date}-${Math.random().toString(36).slice(2, 7)}`),
-        date,
-        name: String(a.activityName ?? mappedType),
-        type: mappedType,
-        rawActivityType: typeKey,
-        isAerobicEndurance: mappedType === 'running' || mappedType === 'cycling' || mappedType === 'swimming',
-        durationMinutes: Math.round(durationSec / 60),
-        distanceMeters,
-        avgPaceSecPerKm,
-        avgHr: a.averageHR ? Number(a.averageHR) : undefined,
-        maxHr: a.maxHR ? Number(a.maxHR) : undefined,
-        activeCalories: a.calories ? Number(a.calories) : undefined,
-        steps: a.steps ? Number(a.steps) : undefined,
-        aerobicTe,
-        anaerobicTe,
-        totalSets,
-        totalReps,
-        hrZoneSeconds:
-          a.hrTimeInZone_1 !== undefined
-            ? [
-                Number(a.hrTimeInZone_1 ?? 0),
-                Number(a.hrTimeInZone_2 ?? 0),
-                Number(a.hrTimeInZone_3 ?? 0),
-                Number(a.hrTimeInZone_4 ?? 0),
-                Number(a.hrTimeInZone_5 ?? 0),
-              ]
-            : undefined,
-      };
-      const list = workoutsByDate.get(date) ?? [];
+      const w = parseGarminActivity(a);
+      if (!w) continue;
+      const list = workoutsByDate.get(w.date) ?? [];
       list.push(w);
-      workoutsByDate.set(date, list);
+      workoutsByDate.set(w.date, list);
     }
 
     const dayChunks = splitDateRanges(
@@ -908,9 +1553,17 @@ export class GarminPersonalApiClient {
               asNullableNumber(summaryResp?.maxHeartRate);
             const totalDistanceM = asNullableNumber(summaryResp?.totalDistanceMeters);
             const floorsAscended = asNullableNumber(summaryResp?.floorsAscended);
-            const napMinutes =
-              secondsToNullableMinutes(dto.napTimeSeconds) ??
-              secondsToNullableMinutes(sleepResp?.napTimeSeconds);
+            const { napMinutes, daytimeRestRecharge } = extractDaytimeRestRecharge({
+              date: d,
+              sleepResp,
+              dto,
+              bbDay,
+              stressResp,
+              hrResp,
+              rhr,
+              waketimeMinFromMidnight: timing.waketimeMinFromMidnight,
+              workouts: dayWorkouts,
+            });
 
             const metric: DailyGarminMetrics = {
               date: d,
@@ -931,6 +1584,7 @@ export class GarminPersonalApiClient {
                 lightMinutes: dto.lightSleepSeconds ? Math.round(Number(dto.lightSleepSeconds) / 60) : null,
                 awakeMinutes: dto.awakeSleepSeconds ? Math.round(Number(dto.awakeSleepSeconds) / 60) : null,
                 napMinutes,
+                daytimeRestRecharge,
                 score:
                   (dto.sleepScores as { overall?: { value?: number } } | undefined)?.overall?.value ?? null,
                 bedtimeMinFromMidnight: timing.bedtimeMinFromMidnight,

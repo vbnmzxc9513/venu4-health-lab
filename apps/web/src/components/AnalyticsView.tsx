@@ -46,6 +46,8 @@ export function AnalyticsView({
   const [hydrationOk, setHydrationOk] = useState(latestRec?.bodyPulse?.hydrationOk ?? true);
   const [creatineActive, setCreatineActive] = useState(bundle.body.creatineActive);
   const [pulseSaved, setPulseSaved] = useState(false);
+  const [inspectedSleepDate, setInspectedSleepDate] = useState<string | null>(null);
+  const [showAllNaps, setShowAllNaps] = useState(false);
 
   if (!latestRec || bundle.hrvSeries.length === 0) {
     return (
@@ -190,88 +192,217 @@ export function AnalyticsView({
     );
   };
 
-  // 2. Sleep Stacked Bars (14d)
+  const formatClockMin = (min: number) => {
+    const norm = ((Math.round(min) % 1440) + 1440) % 1440;
+    return `${Math.floor(norm / 60).toString().padStart(2, '0')}:${(norm % 60).toString().padStart(2, '0')}`;
+  };
+
+  // 2. Sleep Stacked Bars (14d) + Floating Nap / Inferred Daytime Recharge Caps + Tap-to-Inspect
   const renderSleepSvg = () => {
     const last14 = bundle.records.slice(-14);
-    const w = 640;
-    const xStart = 44;
-    const xEnd = 620;
+    const w = 340;
+    const h = 184;
+    const xStart = 30;
+    const xEnd = 330;
+    const yBottom = 152;
     const slotW = (xEnd - xStart) / Math.max(1, last14.length);
-    const barW = Math.max(14, slotW - 10);
-    const maxMin = 570;
-    const mapH = (min: number) => (Math.min(maxMin, min) / maxMin) * 124;
-    const targetY = 148 - mapH(bundle.profile.sleepTargetMinutes);
+    const barW = Math.max(10, Math.min(18, slotW - 5));
+    const maxMin = 600;
+    const mapH = (min: number) => (Math.min(maxMin, Math.max(0, min)) / maxMin) * 126;
+    const targetY = yBottom - mapH(bundle.profile.sleepTargetMinutes);
+
+    const inspectedRec = inspectedSleepDate
+      ? last14.find((r) => r.date === inspectedSleepDate) ?? null
+      : null;
 
     return (
-      <svg viewBox={`0 0 ${w} 178`} className="w-full h-auto" role="img" aria-label="近 14 日睡眠柱狀圖">
-        <line
-          x1={xStart}
-          y1={targetY}
-          x2={xEnd}
-          y2={targetY}
-          stroke="var(--primary)"
-          strokeWidth="1.8"
-          strokeDasharray="5 4"
-        />
-        <text x="38" y={targetY + 4} textAnchor="end" fontSize="11" fontWeight="800" fill="var(--primary)">
-          {(bundle.profile.sleepTargetMinutes / 60).toFixed(1)}h
-        </text>
-        <text x="38" y="150" textAnchor="end" fontSize="11" fontWeight="700" fill="var(--muted)">
-          0h
-        </text>
+      <div className="space-y-2">
+        {inspectedRec && (
+          <div className="px-3 py-2 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)] flex items-center justify-between gap-2 text-xs">
+            <div className="min-w-0 font-bold tabular-nums">
+              <span className="font-black text-[var(--fg)]">{inspectedRec.date.slice(5)}</span>
+              {' · '}
+              <span>
+                夜間{' '}
+                {inspectedRec.garmin.sleep.totalMinutes
+                  ? `${Math.floor(inspectedRec.garmin.sleep.totalMinutes / 60)}h${inspectedRec.garmin.sleep.totalMinutes % 60}m`
+                  : '未記錄'}
+                {inspectedRec.garmin.sleep.score ? `（評分 ${inspectedRec.garmin.sleep.score}）` : ''}
+              </span>
+              {(inspectedRec.garmin.sleep.napMinutes ?? 0) > 0 ? (
+                <span className="text-[var(--accent-teal-fg)] font-black">
+                  {' '}
+                  ＋ 💤 午睡 {inspectedRec.garmin.sleep.napMinutes}分
+                </span>
+              ) : inspectedRec.garmin.sleep.daytimeRestRecharge &&
+                inspectedRec.garmin.sleep.daytimeRestRecharge.totalMinutes > 0 ? (
+                <span className="text-[var(--accent-teal-fg)] font-black">
+                  {' '}
+                  ＋ 🔋 日間回充 ~{inspectedRec.garmin.sleep.daytimeRestRecharge.totalMinutes}分 (+
+                  {inspectedRec.garmin.sleep.daytimeRestRecharge.bbGain}⚡)
+                </span>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              onClick={() => setInspectedSleepDate(null)}
+              className="w-6 h-6 rounded-lg bg-[var(--card)] border border-[var(--border)] text-[10px] font-black text-[var(--muted)] shrink-0 cursor-pointer"
+              aria-label="關閉當日明細"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
-        {last14.map((r, i) => {
-          const cx = xStart + i * slotW + slotW / 2;
-          const s = r.garmin.sleep;
-          if (!r.garmin.dataQuality.validNight || !s.totalMinutes) {
-            return (
-              <text key={r.date} x={cx} y="140" textAnchor="middle" fontSize="12" fill="var(--muted)">
-                ○
-              </text>
+        <svg
+          viewBox={`0 0 ${w} ${h}`}
+          className="w-full h-auto"
+          role="img"
+          aria-label="近 14 日睡眠與日間小睡回充柱狀圖"
+        >
+          <line
+            x1={xStart}
+            y1={targetY}
+            x2={xEnd}
+            y2={targetY}
+            stroke="var(--primary)"
+            strokeWidth="1.4"
+            strokeDasharray="4 3"
+          />
+          <text x="26" y={targetY + 3} textAnchor="end" fontSize="9.5" fontWeight="800" fill="var(--primary)">
+            {(bundle.profile.sleepTargetMinutes / 60).toFixed(1)}h
+          </text>
+          <text x="26" y={yBottom + 3} textAnchor="end" fontSize="9.5" fontWeight="700" fill="var(--muted)">
+            0h
+          </text>
+
+          {last14.map((r, i) => {
+            const cx = xStart + i * slotW + slotW / 2;
+            const s = r.garmin.sleep;
+            const isSel = inspectedSleepDate === r.date;
+            const confirmedNap = typeof s.napMinutes === 'number' && s.napMinutes > 0 ? s.napMinutes : 0;
+            const inferredRecharge =
+              confirmedNap === 0 && s.daytimeRestRecharge && s.daytimeRestRecharge.totalMinutes > 0
+                ? s.daytimeRestRecharge.totalMinutes
+                : 0;
+            const capMin = confirmedNap || inferredRecharge;
+            const capH = capMin > 0 ? Math.max(5, mapH(capMin)) : 0;
+
+            if (!r.garmin.dataQuality.validNight || !s.totalMinutes) {
+              return (
+                <g
+                  key={r.date}
+                  onClick={() => setInspectedSleepDate(isSel ? null : r.date)}
+                  className="cursor-pointer"
+                >
+                  <text x={cx} y={yBottom - 6} textAnchor="middle" fontSize="11" fill="var(--muted)">
+                    ○
+                  </text>
+                  {i % 3 === 0 && (
+                    <text x={cx} y={h - 10} textAnchor="middle" fontSize="9" fontWeight="700" fill="var(--muted)">
+                      {r.date.slice(5)}
+                    </text>
+                  )}
+                </g>
+              );
+            }
+            const hDeep = mapH(s.deepMinutes ?? 0);
+            const hRem = mapH(s.remMinutes ?? 0);
+            const hLight = mapH(
+              s.lightMinutes ?? Math.max(0, s.totalMinutes - (s.deepMinutes ?? 0) - (s.remMinutes ?? 0))
             );
-          }
-          const hDeep = mapH(s.deepMinutes ?? 0);
-          const hRem = mapH(s.remMinutes ?? 0);
-          const hLight = mapH(
-            s.lightMinutes ?? Math.max(0, s.totalMinutes - (s.deepMinutes ?? 0) - (s.remMinutes ?? 0))
-          );
-          let y = 148;
-          return (
-            <g key={r.date}>
-              <rect
-                x={cx - barW / 2}
-                y={(y -= hDeep)}
-                width={barW}
-                height={hDeep}
-                fill="var(--chart-6)"
-                rx="3"
-              />
-              <rect
-                x={cx - barW / 2}
-                y={(y -= hRem)}
-                width={barW}
-                height={hRem}
-                fill="var(--chart-1)"
-                rx="2"
-              />
-              <rect
-                x={cx - barW / 2}
-                y={(y -= hLight)}
-                width={barW}
-                height={hLight}
-                fill="var(--chart-4)"
-                opacity="0.45"
-                rx="3"
-              />
-              {i % 2 === 0 && (
-                <text x={cx} y="168" textAnchor="middle" fontSize="10" fontWeight="700" fill="var(--muted)">
-                  {r.date.slice(5)}
-                </text>
-              )}
-            </g>
-          );
-        })}
-      </svg>
+            let y = yBottom;
+            const yDeep = (y -= hDeep);
+            const yRem = (y -= hRem);
+            const yLight = (y -= hLight);
+            const capY = Math.max(8, yLight - 2.5 - capH);
+
+            return (
+              <g
+                key={r.date}
+                onClick={() => setInspectedSleepDate(isSel ? null : r.date)}
+                className="cursor-pointer"
+              >
+                {isSel && (
+                  <rect
+                    x={cx - slotW / 2 + 1}
+                    y="6"
+                    width={slotW - 2}
+                    height={yBottom - 4}
+                    rx="5"
+                    fill="var(--primary)"
+                    opacity="0.1"
+                  />
+                )}
+                <rect x={cx - barW / 2} y={yDeep} width={barW} height={hDeep} fill="var(--chart-6)" rx="2.5" />
+                <rect x={cx - barW / 2} y={yRem} width={barW} height={hRem} fill="var(--chart-1)" rx="2" />
+                <rect
+                  x={cx - barW / 2}
+                  y={yLight}
+                  width={barW}
+                  height={hLight}
+                  fill="var(--chart-4)"
+                  opacity="0.45"
+                  rx="2.5"
+                />
+                {/* Floating Daytime Cap (Solid Mint = Garmin Confirmed Nap; Dashed Mint = BB+Stress Inferred Recharge) */}
+                {capH > 0 && confirmedNap > 0 && (
+                  <rect
+                    x={cx - barW / 2}
+                    y={capY}
+                    width={barW}
+                    height={capH}
+                    fill="var(--accent-teal-stroke)"
+                    rx="2.5"
+                  />
+                )}
+                {capH > 0 && inferredRecharge > 0 && (
+                  <rect
+                    x={cx - barW / 2}
+                    y={capY}
+                    width={barW}
+                    height={capH}
+                    fill="var(--accent-teal-stroke)"
+                    fillOpacity="0.2"
+                    stroke="var(--accent-teal-stroke)"
+                    strokeWidth="1.2"
+                    strokeDasharray="2.5 1.8"
+                    rx="2.5"
+                  />
+                )}
+                {(i === 0 || i === last14.length - 1 || i % 3 === 0) && (
+                  <text x={cx} y={h - 10} textAnchor="middle" fontSize="9" fontWeight="700" fill="var(--muted)">
+                    {r.date.slice(5)}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+
+        <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[10px] font-extrabold text-[var(--muted)]">
+          <span className="inline-flex items-center gap-1">
+            <span className="w-2.5 h-2.5 rounded-sm bg-[var(--chart-6)]" />
+            深睡
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="w-2.5 h-2.5 rounded-sm bg-[var(--chart-1)]" />
+            REM
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="w-2.5 h-2.5 rounded-sm bg-[var(--chart-4)] opacity-55" />
+            淺睡
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="w-2.5 h-2.5 rounded-sm bg-[var(--accent-teal-stroke)]" />
+            手錶午睡
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="w-2.5 h-2.5 rounded-sm border border-dashed border-[var(--accent-teal-stroke)] bg-[var(--accent-teal-soft)]" />
+            推論回充
+          </span>
+        </div>
+      </div>
     );
   };
 
@@ -622,6 +753,156 @@ export function AnalyticsView({
           <div className="text-[11px] font-bold text-[var(--muted)] text-center tabular-nums">
             入睡作息波動：±{bundle.sleep.tier1.midSleepSdMinutes14d ?? '—'} 分鐘（越低代表作息越規律）
           </div>
+
+          {/* Daytime Nap & Zero-Manual Passive Recharge Card (14d) */}
+          {(() => {
+            const fmtClock = (min: number) => {
+              const clamped = Math.max(0, Math.min(1439, Math.round(min)));
+              const hh = String(Math.floor(clamped / 60)).padStart(2, '0');
+              const mm = String(clamped % 60).padStart(2, '0');
+              return `${hh}:${mm}`;
+            };
+            const last14 = bundle.records.slice(-14);
+            const events = last14
+              .map((r) => {
+                const s = r.garmin.sleep;
+                const napMin = typeof s.napMinutes === 'number' && s.napMinutes > 0 ? s.napMinutes : 0;
+                const dr = s.daytimeRestRecharge;
+                const totalMin = napMin > 0 ? napMin : (dr?.totalMinutes ?? 0);
+                if (totalMin <= 0) return null;
+                const isConfirmed = napMin > 0 || dr?.confidence === 'confirmed_nap';
+                const primarySeg = dr?.segments?.[0];
+                const windowLabel = primarySeg
+                  ? `${fmtClock(primarySeg.startMinFromMidnight)}–${fmtClock(primarySeg.endMinFromMidnight)}`
+                  : null;
+                return {
+                  date: r.date,
+                  totalMin,
+                  isConfirmed,
+                  bbGain: dr?.bbGain ?? 0,
+                  lateWarning: Boolean(dr?.lateNapWarning || totalMin > 45),
+                  windowLabel,
+                  segCount: dr?.segments?.length ?? 1,
+                };
+              })
+              .filter((e): e is NonNullable<typeof e> => e !== null)
+              .reverse();
+
+            const confirmed = events.filter((e) => e.isConfirmed);
+            const inferred = events.filter((e) => !e.isConfirmed);
+            const avgConfirmed =
+              confirmed.length > 0
+                ? Math.round(confirmed.reduce((a, b) => a + b.totalMin, 0) / confirmed.length)
+                : 0;
+            const avgInferred =
+              inferred.length > 0
+                ? Math.round(inferred.reduce((a, b) => a + b.totalMin, 0) / inferred.length)
+                : 0;
+            const visibleEvents = showAllNaps ? events : events.slice(0, 3);
+
+            return (
+              <div className="p-3 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-sm">☀️</span>
+                    <span className="text-xs font-black">近 14 天日間小睡與回充</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onShowInfo(
+                        '零手動日間小睡與回充偵測',
+                        'Garmin 自動午睡常漏抓 15–30 分鐘短睡或姿勢不符的閉目養神。本系統免手動設定，同時整合兩層訊號：① 手錶原生偵測午睡（實心青綠）；② 從白天 Body Battery 靜息上升＋低壓力（<25）＋低心率自動推論副交感回充（虛線青綠）。為維護科學嚴謹度，日間小睡／回充不扣抵夜間睡眠債，並於 15:30 後或超過 45 分鐘提示「偏晚」。'
+                      )
+                    }
+                    className="btn-3d btn-3d-ghost w-6 h-6 rounded-full text-[11px] shrink-0"
+                    aria-label="日間小睡偵測說明"
+                  >
+                    ?
+                  </button>
+                </div>
+
+                {events.length === 0 ? (
+                  <p className="text-[11px] font-bold text-[var(--muted)] leading-relaxed">
+                    近 14 天未偵測到日間午睡或顯著副交感回充段（系統會自動融合手錶午睡與白天電量／低壓力回充，無須手動輸入）。
+                  </p>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-extrabold tabular-nums">
+                      {confirmed.length > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--accent-teal-soft)] text-[var(--accent-teal-fg)] border border-[var(--accent-teal-stroke)]/40">
+                          💤 手錶午睡 {confirmed.length} 天 · 均 {avgConfirmed} 分
+                        </span>
+                      )}
+                      {inferred.length > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-[var(--accent-teal-soft)]/70 text-[var(--accent-teal-fg)] border border-dashed border-[var(--accent-teal-stroke)]">
+                          🔋 推論回充 {inferred.length} 天 · 均 {avgInferred} 分
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {visibleEvents.map((ev) => (
+                        <div
+                          key={ev.date}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-[11px]"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-black tabular-nums text-[var(--fg)]">
+                              {ev.date.slice(5)}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded-md text-[10px] font-extrabold shrink-0 ${
+                                ev.isConfirmed
+                                  ? 'bg-[var(--accent-teal-soft)] text-[var(--accent-teal-fg)]'
+                                  : 'bg-[var(--accent-teal-soft)]/60 text-[var(--accent-teal-fg)] border border-dashed border-[var(--accent-teal-stroke)]'
+                              }`}
+                            >
+                              {ev.isConfirmed ? '💤 午睡' : '🔋 回充'}
+                            </span>
+                            {ev.windowLabel && (
+                              <span className="font-bold text-[var(--muted)] tabular-nums truncate">
+                                {ev.windowLabel}
+                                {ev.segCount > 1 ? ` (+${ev.segCount - 1})` : ''}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                            <span className="font-black text-[var(--accent-teal-fg)]">
+                              {ev.isConfirmed ? `${ev.totalMin}分` : `~${ev.totalMin}分`}
+                            </span>
+                            {ev.bbGain > 0 && (
+                              <span className="font-extrabold text-[var(--muted)]">
+                                +{ev.bbGain}⚡
+                              </span>
+                            )}
+                            {ev.lateWarning && (
+                              <span
+                                className="px-1.5 py-0.5 rounded-md bg-[var(--warn-bg)] text-[var(--warn)] text-[10px] font-black"
+                                title="15:30 後結束或超過 45 分鐘可能延後夜間入睡"
+                              >
+                                ⚠️ 偏晚
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {events.length > 3 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllNaps((v) => !v)}
+                        className="w-full py-1 rounded-xl text-[11px] font-extrabold text-[var(--muted)] hover:text-[var(--fg)] hover:bg-[var(--card)] transition cursor-pointer"
+                      >
+                        {showAllNaps ? '收合紀錄 ▴' : `展開全部 ${events.length} 筆紀錄 ▾`}
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
 

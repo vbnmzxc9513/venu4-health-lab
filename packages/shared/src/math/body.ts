@@ -1,4 +1,5 @@
 import type { DailyVaultRecord, PhysiologyProfile } from '../types.js';
+import { isEffectiveValidNight, shiftIsoDate } from '../merge.js';
 import { mean } from './hrv.js';
 
 export interface BodyAnalyticsSummary {
@@ -99,10 +100,27 @@ export function computeBodyAnalytics(
     }
   }
 
-  // True NEAT = totalSteps - workoutSteps
-  const neatAll = sorted.map((r) => Math.max(0, r.garmin.steps.neatSteps));
-  const last14Neat = neatAll.slice(-14);
-  const prior14Neat = neatAll.slice(-28, -14);
+  // True NEAT = totalSteps - workoutSteps (calendar-date 14d windows, excluding activity-only historical shells)
+  const latestDate = sorted[sorted.length - 1]?.date ?? '';
+  const cutoff14 = latestDate ? shiftIsoDate(latestDate, -13) : '';
+  const cutoff28 = latestDate ? shiftIsoDate(latestDate, -27) : '';
+  const cutoff7 = latestDate ? shiftIsoDate(latestDate, -6) : '';
+
+  const isActivityOnlyShell = (r: DailyVaultRecord) =>
+    !isEffectiveValidNight(r) &&
+    r.garmin.steps.neatSteps === 0 &&
+    r.garmin.steps.total === r.garmin.steps.workoutSteps;
+
+  const last14Neat = latestDate
+    ? sorted
+        .filter((r) => r.date >= cutoff14 && !isActivityOnlyShell(r))
+        .map((r) => Math.max(0, r.garmin.steps.neatSteps))
+    : [];
+  const prior14Neat = latestDate
+    ? sorted
+        .filter((r) => r.date >= cutoff28 && r.date < cutoff14 && !isActivityOnlyShell(r))
+        .map((r) => Math.max(0, r.garmin.steps.neatSteps))
+    : [];
 
   const avgNeat14 = last14Neat.length ? Math.round(mean(last14Neat)) : null;
   const priorNeat14 = prior14Neat.length >= 7 ? Math.round(mean(prior14Neat)) : null;
@@ -116,7 +134,9 @@ export function computeBodyAnalytics(
     neatDropPct <= -20 &&
     (avgNeat14 === null || avgNeat14 < profile.dailyNeatStepGoal);
 
-  const proteinHitDays7d = sorted.slice(-7).filter((r) => r.bodyPulse?.proteinHit === true).length;
+  const proteinHitDays7d = latestDate
+    ? sorted.filter((r) => r.date >= cutoff7 && r.bodyPulse?.proteinHit === true).length
+    : 0;
 
   return {
     latestWeightKg: latestWeight !== null ? Math.round(latestWeight * 10) / 10 : null,

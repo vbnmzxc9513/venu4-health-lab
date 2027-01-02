@@ -3,6 +3,7 @@ import {
   shiftIsoDate,
   type DailyGarminMetrics,
   type HealthConnectDailyPayload,
+  type WorkoutSummary,
 } from '@venu4/shared';
 import { VaultService } from './domain/commands.js';
 import {
@@ -14,6 +15,7 @@ import {
   HealthEventInputSchema,
   MarkUnwornInputSchema,
   ProfilePatchSchema,
+  SyncActivitiesRequestSchema,
   SyncRangeRequestSchema,
   WorkoutContextInputSchema,
   parseOrThrow,
@@ -110,6 +112,10 @@ function createVaultGateway(env: WorkerEnv, kv: VaultKvStore) {
     };
 
     const gateway: McpVaultGateway & {
+      upsertGarminActivities: (
+        workoutsByDate: Record<string, WorkoutSummary[]>,
+        coverageStartDate?: string
+      ) => Promise<{ daysTouched: number; months: string[]; driveSyncDeferred: boolean }>;
       ingestHealthConnect: (
         payloads: HealthConnectDailyPayload[]
       ) => Promise<{ updated: number; months: string[]; audit: unknown }>;
@@ -120,6 +126,8 @@ function createVaultGateway(env: WorkerEnv, kv: VaultKvStore) {
       computeDashboardBundle: () => callDo('dashboard'),
       upsertGarminMetrics: (metrics: DailyGarminMetrics[], rawByDate?: Record<string, unknown>, syncError?: string) =>
         callDo('upsert_garmin', { metrics, rawByDate, syncError }),
+      upsertGarminActivities: (workoutsByDate, coverageStartDate) =>
+        callDo('upsert_garmin_activities', { workoutsByDate, coverageStartDate }),
       ingestHealthConnect: (payloads) => callDo('ingest_health_connect', payloads),
       writeDailyCheckin: (params) => callDo('checkin', params),
       writeWorkoutContext: (ctx) => callDo('workout_context', ctx),
@@ -441,6 +449,52 @@ h1{margin:0 0 6px;font-size:22px}p{color:#334155;font-size:14px}a{color:#1d4ed8;
             start,
             end,
             updated: res.updated,
+            endpointWarnings: fetched.endpointErrors.length,
+          },
+          env
+        );
+      }
+
+      // Fast Activity-Only Sync / Backfill (up to 365 days in a single lightweight request)
+      if (path === '/api/sync/activities' && request.method === 'POST') {
+        const rawBody = await request.json().catch(() => ({}));
+        const parsed = parseOrThrow(SyncActivitiesRequestSchema, rawBody);
+        if (!garminClient) {
+          return jsonResponse(
+            { synced: false, error: 'GARMIN_PERSONAL_API_KEY 尚未設定，請先於 Cloudflare Workers 設定 Secret' },
+            env,
+            400
+          );
+        }
+        const bundle = await vault.computeDashboardBundle();
+        const todayLocal = getTodayInTimezone(bundle.profile.timezone);
+        let start = parsed.startDate;
+        let end = parsed.endDate;
+        if (!start || !end) {
+          const days = parsed.days ?? 365;
+          end = todayLocal;
+          start = shiftIsoDate(end, -(days - 1));
+        }
+        const spanDays =
+          Math.round(
+            (new Date(end + 'T00:00:00Z').getTime() - new Date(start + 'T00:00:00Z').getTime()) /
+              86_400_000
+          ) + 1;
+        if (spanDays > 366) {
+          throw new ValidationError('單次活動補抓上限為 366 天');
+        }
+
+        const fetched = await garminClient.fetchActivitiesRange(start, end);
+        const res = await vault.upsertGarminActivities(fetched.workoutsByDate, start);
+        return jsonResponse(
+          {
+            synced: true,
+            start,
+            end,
+            activitiesFetched: fetched.activitiesFetched,
+            daysTouched: res.daysTouched,
+            monthsTouched: res.months.length,
+            driveSyncQueued: res.driveSyncDeferred,
             endpointWarnings: fetched.endpointErrors.length,
           },
           env

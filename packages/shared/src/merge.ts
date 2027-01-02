@@ -133,11 +133,75 @@ function preferNonNull<T>(incoming: T | null | undefined, existing: T | null | u
   return existing ?? null;
 }
 
-function mergeWorkouts(existing: WorkoutSummary[], incoming: WorkoutSummary[]): WorkoutSummary[] {
+function mergeSingleWorkout(existing: WorkoutSummary | undefined, incoming: WorkoutSummary): WorkoutSummary {
+  if (!existing) return incoming;
+  const merged: WorkoutSummary = { ...existing };
+  for (const [k, v] of Object.entries(incoming) as Array<[keyof WorkoutSummary, unknown]>) {
+    if (v !== undefined) {
+      (merged as unknown as Record<string, unknown>)[k] = v;
+    }
+  }
+  return merged;
+}
+
+export function mergeWorkouts(existing: WorkoutSummary[], incoming: WorkoutSummary[]): WorkoutSummary[] {
   const byId = new Map<string, WorkoutSummary>();
   for (const w of existing) byId.set(w.id, w);
-  for (const w of incoming) byId.set(w.id, w);
-  return [...byId.values()];
+  for (const w of incoming) byId.set(w.id, mergeSingleWorkout(byId.get(w.id), w));
+  return [...byId.values()].sort((a, b) => {
+    const tA = a.startTimeLocal ?? a.date;
+    const tB = b.startTimeLocal ?? b.date;
+    return tA.localeCompare(tB);
+  });
+}
+
+/**
+ * Safely merges activity-only Garmin sync results into a day's vault record:
+ * - On existing days: ONLY merges workouts (upgrading new fields by ID while keeping `hc-*` workouts)
+ *   and updates `steps.workoutSteps` / `neatSteps` without touching HRV, sleep, stress, BB, dayFlags, or contexts.
+ * - On brand-new historical days: marks `validNight: false` and `baselineExcluded: true` so 60d HRV/sleep baselines
+ *   and 14d NEAT averages are NEVER polluted by activity-only historical shells.
+ */
+export function mergeWorkoutsOnlyIntoRecord(
+  existingRec: DailyVaultRecord | undefined,
+  date: string,
+  incomingWorkouts: WorkoutSummary[],
+  syncedAt = new Date().toISOString()
+): DailyVaultRecord {
+  const rec = existingRec ? structuredClone(existingRec) : createEmptyDailyRecord(date);
+  const workouts = mergeWorkouts(rec.garmin.workouts, incomingWorkouts);
+  rec.garmin.workouts = workouts;
+
+  const workoutSteps = workouts.reduce((s, w) => s + (w.steps ?? 0), 0);
+  if (existingRec) {
+    const total = Math.max(rec.garmin.steps.total, workoutSteps);
+    rec.garmin.steps = {
+      ...rec.garmin.steps,
+      total,
+      workoutSteps,
+      neatSteps: Math.max(0, total - workoutSteps),
+    };
+  } else {
+    rec.garmin.syncedAt = syncedAt;
+    rec.garmin.dataQuality = {
+      validNight: false,
+      sleepHours: null,
+      hrvCoveragePct: 0,
+      baselineExcluded: true,
+      exclusionReason: '僅運動紀錄（未含夜間生理資料）',
+    };
+    rec.garmin.steps = {
+      ...rec.garmin.steps,
+      total: workoutSteps,
+      workoutSteps,
+      neatSteps: 0,
+    };
+  }
+
+  const srcs = new Set<HealthDataSource>(rec.sources ?? []);
+  srcs.add('garmin');
+  rec.sources = [...srcs];
+  return rec;
 }
 
 function recomputeSteps(
@@ -205,6 +269,10 @@ export function mergeGarminMetrics(
       lightMinutes: preferNonNull(incoming.sleep.lightMinutes, existing.sleep.lightMinutes),
       awakeMinutes: preferNonNull(incoming.sleep.awakeMinutes, existing.sleep.awakeMinutes),
       napMinutes: preferNonNull(incoming.sleep.napMinutes, existing.sleep.napMinutes),
+      daytimeRestRecharge: preferNonNull(
+        incoming.sleep.daytimeRestRecharge,
+        existing.sleep.daytimeRestRecharge
+      ),
       score: preferNonNull(incoming.sleep.score, existing.sleep.score),
       bedtimeMinFromMidnight: preferNonNull(
         incoming.sleep.bedtimeMinFromMidnight,

@@ -22,6 +22,7 @@ import {
   runChunkedBackfill,
   runGarminDiagnose,
   saveServerConfig,
+  syncGarminActivities,
   testServerConnection,
   type DashboardBundle,
   type GarminDiagnoseReport,
@@ -664,6 +665,30 @@ export function SettingsDrawer(props: Props) {
                         補抓 {d} 天
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      disabled={backfillRunning || mode !== 'cloud'}
+                      onClick={async () => {
+                        setBackfillRunning(true);
+                        setBackfillMsg('正在快抓過去 365 天運動活動（約 3 秒）...');
+                        try {
+                          const res = await syncGarminActivities(365);
+                          if (!res.localDemo) {
+                            setBackfillMsg(
+                              `已補齊 ${res.activitiesFetched} 筆運動（最早 ${res.start}）✓${res.driveSyncQueued ? ' · Drive 背景備份中' : ''}`
+                            );
+                            onServerReconnected();
+                          }
+                        } catch (err) {
+                          setBackfillMsg(err instanceof Error ? err.message : '失敗');
+                        } finally {
+                          setBackfillRunning(false);
+                        }
+                      }}
+                      className="btn-3d btn-3d-primary px-3 py-1.5 text-xs"
+                    >
+                      ⚡ 365 天運動快抓
+                    </button>
                     <button
                       type="button"
                       disabled={diagnosing || !serverUrl.trim()}

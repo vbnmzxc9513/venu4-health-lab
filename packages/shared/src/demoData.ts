@@ -151,16 +151,27 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
       workouts.push({
         id: `act-${date}-run`,
         date,
+        startTimeLocal: `${date} 18:30:00`,
         name: dow === 1 ? 'Zone 2 有氧慢跑' : '節奏有氧跑',
         type: 'running',
+        rawActivityType: 'running',
         isAerobicEndurance: true,
         durationMinutes: dur,
+        movingDurationMinutes: dur - 1,
         distanceMeters: dist,
         avgPaceSecPerKm: Math.round((dur * 60) / (dist / 1000)),
+        avgSpeedKmh: Math.round(((dist / 1000) / (dur / 60)) * 10) / 10,
+        elevationGainM: dow === 1 ? 38 : 62,
         avgHr: dow === 1 ? 142 : 155,
         maxHr: dow === 1 ? 156 : 172,
         activeCalories: dur * 10,
         steps: workoutSteps,
+        avgCadence: dow === 1 ? 174 : 180,
+        cadenceUnit: 'spm',
+        avgStrideLengthCm: dow === 1 ? 98 : 106,
+        avgPowerW: dow === 1 ? 265 : 312,
+        activityTrainingLoad: dow === 1 ? 68 : 112,
+        bodyBatteryDelta: dow === 1 ? -11 : -16,
         aerobicTe: dow === 1 ? 3.2 : 3.9,
         anaerobicTe: dow === 1 ? 0.4 : 1.6,
         hrZoneSeconds: dow === 1 ? [300, 1800, 480, 120, 0] : [240, 1320, 1020, 420, 0],
@@ -180,16 +191,31 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
       workouts.push({
         id: `act-${date}-str`,
         date,
+        startTimeLocal: `${date} 19:15:00`,
         name: dow === 2 ? '上肢漸進肌力' : '下肢漸進肌力',
         type: 'strength',
+        rawActivityType: 'strength_training',
         isAerobicEndurance: false,
         durationMinutes: dur,
         avgHr: 122,
         maxHr: 156,
         activeCalories: 310,
         steps: workoutSteps,
+        activityTrainingLoad: 42,
+        bodyBatteryDelta: -9,
         totalSets: dow === 2 ? 18 : 16,
         totalReps: dow === 2 ? 168 : 132,
+        volumeLoadKg: dow === 2 ? 5200 : 6800,
+        exerciseSetsSummary:
+          dow === 2
+            ? [
+                { category: 'BENCH_PRESS', sets: 5, reps: 40, maxWeightKg: 70, volumeKg: 2400 },
+                { category: 'ROW', sets: 5, reps: 50, maxWeightKg: 60, volumeKg: 1800 },
+              ]
+            : [
+                { category: 'SQUAT', sets: 5, reps: 35, maxWeightKg: 95, volumeKg: 2900 },
+                { category: 'DEADLIFT', sets: 4, reps: 24, maxWeightKg: 110, volumeKg: 2200 },
+              ],
         hrZoneSeconds: [1200, 1320, 480, 120, 0],
       });
       workoutContexts.push({
@@ -210,14 +236,18 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
       workouts.push({
         id: `act-${date}-bad`,
         date,
+        startTimeLocal: `${date} 20:00:00`,
         name: '羽球雙打對練',
         type: 'badminton',
+        rawActivityType: 'badminton',
         isAerobicEndurance: false,
         durationMinutes: dur,
         avgHr: 146,
         maxHr: 176,
         activeCalories: 620,
         steps: workoutSteps,
+        activityTrainingLoad: 128,
+        bodyBatteryDelta: -18,
         aerobicTe: 3.4,
         anaerobicTe: 3.1,
         hrZoneSeconds: [600, 1500, 1380, 1020, 300],
@@ -231,6 +261,52 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
         modality: 'racket',
         writtenBy: 'web_ui',
         updatedAt: `${date}T21:45:00+08:00`,
+      });
+    } else if (dow === 6 && offset % 14 < 7) {
+      const dur = 25;
+      workouts.push({
+        id: `act-${date}-mob`,
+        date,
+        startTimeLocal: `${date} 10:00:00`,
+        name: '全身活動度與伸展',
+        type: 'other',
+        rawActivityType: 'mobility',
+        isAerobicEndurance: false,
+        durationMinutes: dur,
+        avgHr: 88,
+        maxHr: 106,
+        activeCalories: 75,
+        bodyBatteryDelta: -2,
+        totalSets: 8,
+        totalReps: 64,
+        hrZoneSeconds: [1320, 180, 0, 0, 0],
+      });
+    } else if (dow === 0 && offset >= 20 && offset <= 36) {
+      const dur = 195;
+      workouts.push({
+        id: `act-${date}-snow`,
+        date,
+        startTimeLocal: `${date} 09:30:00`,
+        name: 'Niseko 度假村單板滑雪',
+        type: 'other',
+        rawActivityType: 'resort_snowboarding',
+        isAerobicEndurance: false,
+        durationMinutes: dur,
+        movingDurationMinutes: 112,
+        distanceMeters: 21500,
+        avgSpeedKmh: 22.4,
+        maxSpeedKmh: 48.6,
+        elevationLossM: 3420,
+        lapCount: 9,
+        locationName: 'Kutchan Town',
+        avgHr: 114,
+        maxHr: 158,
+        activeCalories: 1180,
+        activityTrainingLoad: 96,
+        bodyBatteryDelta: -24,
+        aerobicTe: 2.3,
+        anaerobicTe: 1.4,
+        hrZoneSeconds: [4200, 5100, 1800, 600, 0],
       });
     }
 
@@ -262,6 +338,42 @@ export function generateDemoDataset(days = 65, anchorIso = '2026-12-12'): {
           lightMinutes: tst !== null ? Math.round(tst * 0.55) : null,
           awakeMinutes: tst !== null ? Math.round(tst * 0.05) : null,
           napMinutes: dow === 0 ? 25 : 0,
+          daytimeRestRecharge:
+            dow === 0
+              ? {
+                  totalMinutes: 25,
+                  bbGain: 7,
+                  confidence: 'confirmed_nap',
+                  lateNapWarning: false,
+                  segments: [
+                    {
+                      startMinFromMidnight: 13 * 60 + 40,
+                      endMinFromMidnight: 14 * 60 + 5,
+                      durationMinutes: 25,
+                      bbGain: 7,
+                      avgStress: 14,
+                      source: 'garmin_nap',
+                    },
+                  ],
+                }
+              : dow === 3
+                ? {
+                    totalMinutes: 28,
+                    bbGain: 5,
+                    confidence: 'likely_nap_recharge',
+                    lateNapWarning: false,
+                    segments: [
+                      {
+                        startMinFromMidnight: 13 * 60 + 15,
+                        endMinFromMidnight: 13 * 60 + 43,
+                        durationMinutes: 28,
+                        bbGain: 5,
+                        avgStress: 16,
+                        source: 'bb_stress_inferred',
+                      },
+                    ],
+                  }
+                : null,
           score: tst !== null ? Math.min(95, Math.max(52, Math.round(78 - (hadAlcohol ? 16 : 0) + (r - 0.5) * 10))) : null,
           bedtimeMinFromMidnight: midSleep !== null && tst !== null ? Math.round(midSleep - tst / 2) : null,
           waketimeMinFromMidnight: midSleep !== null && tst !== null ? Math.round(midSleep + tst / 2) : null,

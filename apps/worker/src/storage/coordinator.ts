@@ -218,7 +218,27 @@ class SqliteCoordinatorRepository implements VaultRepository {
 
     if (!(await this.drive.isConfiguredAsync())) return;
 
-    // 2. Push dirty partitions to Google Drive; if Drive transiently fails, queue & schedule alarm retry
+    // 2. Push dirty partitions to Google Drive; defer via DO alarm when > 3 months touched to respect Workers subrequest budget
+    const shouldDefer =
+      Boolean(dirty.deferDriveSync) || (dirty.months && new Set(dirty.months).size > 3);
+    if (shouldDefer) {
+      const nowIso = new Date().toISOString();
+      const queueKey = `delta:${Date.now()}`;
+      this.ctx.storage.sql.exec(
+        'INSERT OR REPLACE INTO drive_sync_queue (key, payload_json, attempts, last_error, updated_at) VALUES (?, ?, 0, NULL, ?)',
+        queueKey,
+        JSON.stringify({ ...dirty, deferDriveSync: false }),
+        nowIso
+      );
+      const pendingCount =
+        [...this.ctx.storage.sql.exec<{ cnt: number }>('SELECT COUNT(*) as cnt FROM drive_sync_queue')][0]
+          ?.cnt ?? 1;
+      state.syncStatus.pendingDriveSyncCount = pendingCount;
+      this.writeStateToSqlite(state, { meta: true });
+      await this.ctx.storage.setAlarm(Date.now() + 2_000);
+      return;
+    }
+
     try {
       await this.drive.pushPartitionedDelta(state, dirty);
       state.storageMode = 'google_drive_do';
@@ -256,22 +276,36 @@ class SqliteCoordinatorRepository implements VaultRepository {
     ];
     const state = this.readStateFromSqlite();
     if (rows.length === 0) {
-      // First-time Drive link backup: if SQLite already has records that have never synced to Drive, push all months now
+      // First-time Drive link backup: if SQLite already has records that have never synced to Drive, push up to 3 months per batch
       if (!state.syncStatus.lastDriveSyncAt && state.records.length > 0) {
-        const allMonths = [...new Set(state.records.map((r) => r.date.slice(0, 7)))];
+        const allMonths = [...new Set(state.records.map((r) => r.date.slice(0, 7)))].sort().reverse();
+        const batchMonths = allMonths.slice(0, 3);
+        const restMonths = allMonths.slice(3);
         try {
           await this.drive.pushPartitionedDelta(state, {
             meta: true,
-            months: allMonths,
-            auditMonths: allMonths,
+            months: batchMonths,
+            auditMonths: batchMonths,
             llmExports: true,
           });
           state.storageMode = 'google_drive_do';
           state.syncStatus.lastDriveSyncAt = new Date().toISOString();
           state.syncStatus.lastDriveError = undefined;
+          if (restMonths.length > 0) {
+            this.ctx.storage.sql.exec(
+              'INSERT OR REPLACE INTO drive_sync_queue (key, payload_json, attempts, last_error, updated_at) VALUES (?, ?, 0, NULL, ?)',
+              `delta:${Date.now()}`,
+              JSON.stringify({ meta: false, months: restMonths, auditMonths: restMonths, llmExports: false }),
+              new Date().toISOString()
+            );
+            state.syncStatus.pendingDriveSyncCount = restMonths.length;
+            this.writeStateToSqlite(state, { meta: true });
+            await this.ctx.storage.setAlarm(Date.now() + 5_000);
+            return { flushed: batchMonths.length, remaining: restMonths.length };
+          }
           state.syncStatus.pendingDriveSyncCount = 0;
           this.writeStateToSqlite(state, { meta: true });
-          return { flushed: allMonths.length, remaining: 0 };
+          return { flushed: batchMonths.length, remaining: 0 };
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           state.syncStatus.lastDriveError = msg;
@@ -282,28 +316,57 @@ class SqliteCoordinatorRepository implements VaultRepository {
       return { flushed: 0, remaining: 0 };
     }
 
-    // Merge all queued DirtySyncScopes into one idempotent Drive push
-    const merged: DirtySyncScope = {
-      meta: true,
-      months: [],
-      auditMonths: [],
-      llmExports: true,
-    };
+    // Merge queued scopes and flush at most 3 months per batch so 12-month backfills stay within subrequest limits
+    const allMonthsSet = new Set<string>();
+    const allAuditMonthsSet = new Set<string>();
     let maxAttempts = 1;
     for (const r of rows) {
       maxAttempts = Math.max(maxAttempts, r.attempts);
       const scope = JSON.parse(r.payload_json) as DirtySyncScope;
-      if (scope.months) merged.months!.push(...scope.months);
-      if (scope.auditMonths) merged.auditMonths!.push(...scope.auditMonths);
+      for (const m of scope.months ?? []) allMonthsSet.add(m);
+      for (const am of scope.auditMonths ?? []) allAuditMonthsSet.add(am);
     }
+    const sortedMonths = [...allMonthsSet].sort().reverse();
+    const batchMonths = sortedMonths.slice(0, 3);
+    const remainingMonths = sortedMonths.slice(3);
+    const batchSet = new Set(batchMonths);
+    const batchAuditMonths = [...allAuditMonthsSet].filter((m) => batchSet.has(m) || batchMonths.length === 0);
+    const remainingAuditMonths = [...allAuditMonthsSet].filter((m) => !batchSet.has(m) && batchMonths.length > 0);
+
+    const mergedBatch: DirtySyncScope = {
+      meta: true,
+      months: batchMonths,
+      auditMonths: batchAuditMonths,
+      llmExports: remainingMonths.length === 0,
+    };
+
     try {
-      await this.drive.pushPartitionedDelta(state, merged);
+      await this.drive.pushPartitionedDelta(state, mergedBatch);
       this.ctx.storage.sql.exec('DELETE FROM drive_sync_queue');
       state.syncStatus.lastDriveSyncAt = new Date().toISOString();
       state.syncStatus.lastDriveError = undefined;
+
+      if (remainingMonths.length > 0 || remainingAuditMonths.length > 0) {
+        this.ctx.storage.sql.exec(
+          'INSERT OR REPLACE INTO drive_sync_queue (key, payload_json, attempts, last_error, updated_at) VALUES (?, ?, 0, NULL, ?)',
+          `delta:${Date.now()}`,
+          JSON.stringify({
+            meta: false,
+            months: remainingMonths,
+            auditMonths: remainingAuditMonths,
+            llmExports: true,
+          }),
+          new Date().toISOString()
+        );
+        state.syncStatus.pendingDriveSyncCount = remainingMonths.length;
+        this.writeStateToSqlite(state, { meta: true });
+        await this.ctx.storage.setAlarm(Date.now() + 5_000);
+        return { flushed: batchMonths.length || rows.length, remaining: remainingMonths.length };
+      }
+
       state.syncStatus.pendingDriveSyncCount = 0;
       this.writeStateToSqlite(state, { meta: true });
-      return { flushed: rows.length, remaining: 0 };
+      return { flushed: batchMonths.length || rows.length, remaining: 0 };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const nextAttempts = maxAttempts + 1;
@@ -358,6 +421,14 @@ export class VaultCoordinator implements DurableObject {
             syncError?: string;
           };
           result = await this.service.upsertGarminMetrics(p.metrics, p.rawByDate, p.syncError);
+          break;
+        }
+        case 'upsert_garmin_activities': {
+          const p = payload as {
+            workoutsByDate: Parameters<VaultService['upsertGarminActivities']>[0];
+            coverageStartDate?: string;
+          };
+          result = await this.service.upsertGarminActivities(p.workoutsByDate, p.coverageStartDate);
           break;
         }
         case 'ingest_health_connect':

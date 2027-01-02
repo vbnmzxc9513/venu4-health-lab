@@ -173,6 +173,20 @@ export const SyncRangeRequestSchema = z
     { message: 'endDate 不可早於 startDate' }
   );
 
+export const SyncActivitiesRequestSchema = z
+  .object({
+    startDate: IsoDateSchema.optional(),
+    endDate: IsoDateSchema.optional(),
+    days: z.number().int().min(1).max(365).optional(),
+  })
+  .refine(
+    (v) => {
+      if (v.startDate && v.endDate) return v.endDate >= v.startDate;
+      return true;
+    },
+    { message: 'endDate 不可早於 startDate' }
+  );
+
 /**
  * Strips all keys whose value is strictly `undefined` so partial patches never overwrite existing fields.
  */

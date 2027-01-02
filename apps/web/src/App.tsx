@@ -24,6 +24,7 @@ import {
   postCheckinWithConflictHandling,
   postRemote,
   saveLocalVaultRaw,
+  syncGarminActivities,
   type CheckinConflictPayload,
   type DashboardBundle,
 } from './api';
@@ -184,10 +185,14 @@ export default function App() {
 
   const hydrateWorkoutForm = (w: WorkoutSummary, data: DashboardBundle) => {
     setSelectedActivityId(w.id);
-    const existingCtx = data.records
-      .slice(-7)
-      .flatMap((r) => r.workoutContexts)
-      .find((c) => c.activityId === w.id);
+    const sameDayCtx = data.records
+      .find((r) => r.date === w.date)
+      ?.workoutContexts.find((c) => c.activityId === w.id);
+    const existingCtx =
+      sameDayCtx ??
+      data.records
+        .flatMap((r) => r.workoutContexts)
+        .find((c) => c.activityId === w.id);
     if (existingCtx) {
       setSrpe(existingCtx.srpe);
       setMuscleGroups(existingCtx.muscleGroups ?? []);
@@ -213,7 +218,7 @@ export default function App() {
     }
   };
 
-  const hydrateUiFromBundle = (data: DashboardBundle) => {
+  const hydrateUiFromBundle = (data: DashboardBundle, preserveActivityId?: string) => {
     setBundle(data);
     setLoadError(null);
     const latest = data.records[data.records.length - 1];
@@ -226,6 +231,16 @@ export default function App() {
       });
     }
     setSelectedTags(latest?.behaviors.map((b) => b.tag) ?? []);
+    const allWorkouts = [...data.records]
+      .reverse()
+      .flatMap((r) => r.garmin.workouts.filter((w) => w.durationMinutes >= 3));
+    if (preserveActivityId) {
+      const kept = allWorkouts.find((w) => w.id === preserveActivityId);
+      if (kept) {
+        hydrateWorkoutForm(kept, data);
+        return;
+      }
+    }
     const recentWorkouts = data.records
       .slice(-7)
       .reverse()
@@ -233,7 +248,8 @@ export default function App() {
     const firstPending = data.sportBreakdown?.pendingSrpeWorkouts[0];
     const targetWorkout =
       (firstPending && recentWorkouts.find((w) => w.id === firstPending.activityId)) ??
-      recentWorkouts[0];
+      recentWorkouts[0] ??
+      allWorkouts[0];
     if (targetWorkout) {
       hydrateWorkoutForm(targetWorkout, data);
     }
@@ -417,11 +433,24 @@ export default function App() {
   const allRecentWorkouts = [...recent7Records]
     .reverse()
     .flatMap((r) => r.garmin.workouts.filter((w) => w.durationMinutes >= 3));
+  const allVaultWorkouts = [...bundle.records]
+    .reverse()
+    .flatMap((r) => r.garmin.workouts.filter((w) => w.durationMinutes >= 3));
   const loggedWorkoutIds = new Set(
-    recent7Records.flatMap((r) => r.workoutContexts.map((c) => c.activityId))
+    bundle.records.flatMap((r) => r.workoutContexts.map((c) => c.activityId))
   );
   const activeWorkout =
-    allRecentWorkouts.find((w) => w.id === selectedActivityId) ?? allRecentWorkouts[0] ?? null;
+    allVaultWorkouts.find((w) => w.id === selectedActivityId) ??
+    allRecentWorkouts[0] ??
+    allVaultWorkouts[0] ??
+    null;
+  const sheetWorkouts = (() => {
+    const base = allRecentWorkouts.slice(0, 8);
+    if (activeWorkout && !base.some((w) => w.id === activeWorkout.id)) {
+      return [activeWorkout, ...base];
+    }
+    return base.length > 0 ? base : allVaultWorkouts.slice(0, 8);
+  })();
 
   const refreshDemoLocal = (mutator: (draft: DashboardBundle) => void) => {
     const cloned = structuredClone(bundle);
@@ -443,7 +472,8 @@ export default function App() {
 
   const runServerOrDemo = async (
     remoteFn: () => Promise<{ localDemo: boolean }>,
-    demoMutator: (draft: DashboardBundle) => void
+    demoMutator: (draft: DashboardBundle) => void,
+    preserveActivityId?: string
   ) => {
     setApiError(null);
     try {
@@ -452,12 +482,33 @@ export default function App() {
         refreshDemoLocal(demoMutator);
       } else {
         const fresh = await fetchDashboard();
-        hydrateUiFromBundle(fresh);
+        hydrateUiFromBundle(fresh, preserveActivityId);
       }
     } catch (err) {
       setApiError(err instanceof Error ? err.message : '操作寫入失敗');
       throw err;
     }
+  };
+
+  const handleSyncActivities365 = async (): Promise<{
+    activitiesFetched: number;
+    start?: string;
+    driveSyncQueued: boolean;
+  }> => {
+    setApiError(null);
+    const res = await syncGarminActivities(365);
+    if (!res.localDemo) {
+      const fresh = await fetchDashboard();
+      hydrateUiFromBundle(fresh);
+      setSyncNotice(
+        `已快抓近 365 天運動紀錄（共 ${res.activitiesFetched} 筆${res.start ? `，最早 ${res.start}` : ''}）✓`
+      );
+    }
+    return {
+      activitiesFetched: res.activitiesFetched,
+      start: res.start,
+      driveSyncQueued: res.driveSyncQueued,
+    };
   };
 
   const handleSync = async (days = 3) => {
@@ -678,7 +729,8 @@ export default function App() {
         const idx = rec.workoutContexts.findIndex((c) => c.activityId === activeWorkout.id);
         if (idx >= 0) rec.workoutContexts[idx] = entry;
         else rec.workoutContexts.push(entry);
-      }
+      },
+      activeWorkout.id
     );
     setWorkoutSavedMsg(true);
     setTimeout(() => setWorkoutSavedMsg(false), 1600);
@@ -916,8 +968,15 @@ export default function App() {
       ? `${(latestRec.garmin.sleep.totalMinutes / 60).toFixed(1)}h`
       : null;
 
+  const latestNapMin = latestRec?.garmin.sleep.napMinutes ?? 0;
+  const latestRecharge = latestRec?.garmin.sleep.daytimeRestRecharge ?? null;
   const heroPlainSummaryParts: string[] = [];
   if (sleepHoursText) heroPlainSummaryParts.push(`昨夜睡 ${sleepHoursText}`);
+  if (latestNapMin > 0) {
+    heroPlainSummaryParts.push(`午睡 +${latestNapMin}分`);
+  } else if (latestRecharge && latestRecharge.totalMinutes > 0) {
+    heroPlainSummaryParts.push(`日間回充 +${latestRecharge.bbGain}⚡`);
+  }
   if (latestHrv?.hrvMs !== null && latestHrv?.hrvMs !== undefined) {
     heroPlainSummaryParts.push(`恢復力${hrvPlain.label}`);
   }
@@ -1313,8 +1372,12 @@ export default function App() {
                 <div className="text-2xl font-black tabular-nums leading-none">
                   {sleepHoursText ?? '—'}
                 </div>
-                <div className="text-[11px] font-extrabold text-[var(--muted)] tabular-nums">
-                  睡眠債 {(bundle.sleep.tier1.asymmetricSleepDebtMinutes / 60).toFixed(1)}h
+                <div className="text-[11px] font-extrabold text-[var(--muted)] tabular-nums truncate">
+                  {latestNapMin > 0
+                    ? `💤 午睡 +${latestNapMin}分 · 債 ${(bundle.sleep.tier1.asymmetricSleepDebtMinutes / 60).toFixed(1)}h`
+                    : latestRecharge && latestRecharge.totalMinutes > 0
+                      ? `🔋 回充 +${latestRecharge.bbGain}⚡ · 債 ${(bundle.sleep.tier1.asymmetricSleepDebtMinutes / 60).toFixed(1)}h`
+                      : `睡眠債 ${(bundle.sleep.tier1.asymmetricSleepDebtMinutes / 60).toFixed(1)}h`}
                 </div>
               </button>
 
@@ -1465,11 +1528,13 @@ export default function App() {
           />
         )}
 
-        {/* TAB 3: SPORTS HUB (Running / Badminton / Strength + Dual-Track Load) */}
+        {/* TAB 3: SPORTS HUB (Granular All-Sports 7/30/180/365/All + Interactive Trends + Dual-Track Load) */}
         {tab === 'sports' && (
           <SportsView
             bundle={bundle}
             loggedWorkoutIds={loggedWorkoutIds}
+            isCloudMode={dataMode === 'cloud'}
+            onSyncActivities365={handleSyncActivities365}
             onOpenWorkoutLogger={(w) => openQuest('srpe', w)}
             onShowInfo={(title, body) => setInfoSheet({ title, body })}
           />
@@ -1535,7 +1600,7 @@ export default function App() {
         setHooper={setHooper}
         selectedTags={selectedTags}
         setSelectedTags={setSelectedTags}
-        recentWorkouts={allRecentWorkouts.slice(0, 8)}
+        recentWorkouts={sheetWorkouts}
         loggedWorkoutIds={loggedWorkoutIds}
         activeWorkout={activeWorkout}
         onSelectWorkout={(w) => hydrateWorkoutForm(w, bundle)}

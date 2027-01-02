@@ -21,6 +21,9 @@ export interface DayFlags {
 
 export interface SyncHealthStatus {
   lastGarminSyncAt?: string;
+  lastActivitySyncAt?: string;
+  /** Earliest YYYY-MM-DD covered by a completed 365d/historical activity backfill */
+  activityCoverageStartDate?: string;
   lastGarminError?: string;
   lastDriveSyncAt?: string;
   lastDriveError?: string;
@@ -89,31 +92,78 @@ export interface PhysiologyProfile {
   garminKeyExpiresAt?: string; // ISO date YYYY-MM-DD
 }
 
+export interface ExerciseSetSummary {
+  category: string;
+  subCategory?: string;
+  sets: number;
+  reps: number;
+  maxWeightKg?: number;
+  volumeKg?: number;
+}
+
 export interface WorkoutSummary {
   id: string;
   date: string; // YYYY-MM-DD
+  /** Local start timestamp YYYY-MM-DD HH:mm:ss for intra-day ordering */
+  startTimeLocal?: string;
   name: string;
   type: 'running' | 'badminton' | 'cycling' | 'swimming' | 'strength' | 'walking' | 'hiit' | 'other';
-  /** Raw Garmin activityType.typeKey (e.g. resort_snowboarding, mobility, yoga, hiking) */
+  /** Raw Garmin activityType.typeKey (e.g. resort_snowboarding, treadmill_running, mobility, yoga, hiking) */
   rawActivityType?: string;
   isAerobicEndurance: boolean;
   durationMinutes: number;
-  /** Distance in meters (primarily running / cycling / swimming) */
+  /** Actual moving duration in minutes (excludes ski lift rides / strength rest pauses) */
+  movingDurationMinutes?: number;
+  /** Distance in meters (running / cycling / swimming / snowboarding / hiking) */
   distanceMeters?: number;
   /** Derived average pace in seconds per km when distanceMeters > 100 */
   avgPaceSecPerKm?: number;
+  /** Average and max speed in km/h (useful for skiing / snowboarding / cycling) */
+  avgSpeedKmh?: number;
+  maxSpeedKmh?: number;
+  /** Elevation gain/loss and bounds in meters */
+  elevationGainM?: number;
+  elevationLossM?: number;
+  maxElevationM?: number;
+  minElevationM?: number;
   avgHr?: number;
   maxHr?: number;
   activeCalories?: number;
   steps?: number;
+  /** Cadence (spm for running, rpm for cycling, strokes/min for swimming) */
+  avgCadence?: number;
+  maxCadence?: number;
+  cadenceUnit?: 'spm' | 'rpm' | 'strokes';
+  /** Running dynamics & wrist power (Garmin Venu 4 native) */
+  avgStrideLengthCm?: number;
+  avgPowerW?: number;
+  maxPowerW?: number;
+  avgGroundContactTimeMs?: number;
+  avgVerticalOscillationCm?: number;
+  /** Garmin EPOC-based Activity Training Load */
+  activityTrainingLoad?: number;
+  /** Body Battery change during activity (typically negative, e.g. -16) */
+  bodyBatteryDelta?: number;
+  /** Activity VO2max estimate if recorded */
+  vo2MaxValue?: number;
   /** Garmin Aerobic Training Effect (0.0..5.0) */
   aerobicTe?: number;
   /** Garmin Anaerobic Training Effect (0.0..5.0 — key for badminton rallies & intervals) */
   anaerobicTe?: number;
+  /** Garmin Training Effect primary benefit label (e.g. AEROBIC_BASE, TEMPO) */
+  trainingEffectLabel?: string;
+  /** Lap/run count (ski runs, pool laps, track laps) */
+  lapCount?: number;
+  /** Estimated sweat/fluid loss in mL */
+  waterEstimatedMl?: number;
+  /** Location name reported by Garmin (e.g. ski resort town) */
+  locationName?: string;
   /** Strength session working sets / reps / total volume load from Garmin or user */
   totalSets?: number;
   totalReps?: number;
   volumeLoadKg?: number;
+  /** Compact summarized exercise sets from Garmin strength/mobility activities */
+  exerciseSetsSummary?: ExerciseSetSummary[];
   /** Seconds spent in Garmin HR zones 1..5 */
   hrZoneSeconds?: [number, number, number, number, number];
 }
@@ -145,6 +195,25 @@ export interface DataQualityFlags {
   exclusionReason?: string;
 }
 
+export interface DaytimeRestSegment {
+  startMinFromMidnight: number;
+  endMinFromMidnight: number;
+  durationMinutes: number;
+  bbGain: number;
+  avgStress: number | null;
+  avgHr?: number | null;
+  source: 'garmin_nap' | 'bb_stress_inferred';
+}
+
+export interface DaytimeRestRecharge {
+  totalMinutes: number;
+  bbGain: number;
+  confidence: 'confirmed_nap' | 'likely_nap_recharge' | 'passive_rest_recharge';
+  /** True when any rest/nap segment ends after 15:30 or lasts > 45 min (may delay bedtime) */
+  lateNapWarning?: boolean;
+  segments: DaytimeRestSegment[];
+}
+
 export interface DailyGarminMetrics {
   date: string; // YYYY-MM-DD (morning wake date)
   syncedAt: string;
@@ -158,8 +227,10 @@ export interface DailyGarminMetrics {
     remMinutes: number | null;
     lightMinutes: number | null;
     awakeMinutes: number | null;
-    /** Daytime nap minutes from Garmin Daily Sleep (napTimeSeconds) */
+    /** Daytime nap minutes confirmed by Garmin (napTimeSeconds / dailyNapDTOS / BB NAP events) */
     napMinutes?: number | null;
+    /** Zero-manual daytime rest & parasympathetic recharge (Garmin confirmed nap or BB+Stress+HR inferred) */
+    daytimeRestRecharge?: DaytimeRestRecharge | null;
     score: number | null;
     /** Minutes relative to midnight (e.g. -30 = 23:30, +420 = 07:00) */
     bedtimeMinFromMidnight: number | null;

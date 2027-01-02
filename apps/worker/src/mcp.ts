@@ -1,7 +1,12 @@
 import {
   type AgentSource,
+  classifyWorkoutSport,
+  computeSportBreakdown,
+  computeSportWindowAnalytics,
+  estimateAutoWorkoutSrpe,
   getTodayInTimezone,
   shiftIsoDate,
+  type SportTimeWindow,
 } from '@venu4/shared';
 import { z } from 'zod';
 import type { VaultService } from './domain/commands.js';
@@ -67,7 +72,7 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
     name: 'get_today_briefing',
     requiredScope: 'health:read',
     description:
-      'Read today readiness light, corrected HRV x RHR 4-quadrant, 60d ln(rMSSD) SWC band, clinical red flags, dual-track load, sync status, and today Hooper check-in.',
+      'Read today readiness light, corrected HRV x RHR 4-quadrant, 60d ln(rMSSD) SWC band, clinical red flags, dual-track load, daytime nap/recharge, active cross-model constraints, sync status, and today Hooper check-in.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     run: async (_args, { vault }) => {
       const b = await vault.computeDashboardBundle();
@@ -76,6 +81,10 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
       const latestSrpe = b.srpeTrack[b.srpeTrack.length - 1] ?? null;
       const latestPmc = b.pmcTrack[b.pmcTrack.length - 1] ?? null;
       const g = latestRec?.garmin ?? null;
+      const activeConstraints = b.reviews
+        .slice(0, 3)
+        .flatMap((r) => r.activeConstraints)
+        .slice(0, 5);
       return {
         date: latestRec?.date ?? b.readiness.date,
         storageMode: b.storageMode,
@@ -111,6 +120,7 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
         sources: latestRec?.sources ?? [],
         hooper: latestRec?.hooper ?? null,
         behaviors: latestRec?.behaviors ?? [],
+        activeConstraints,
         activeExperiments: b.experiments.filter((e) => e.status === 'active'),
       };
     },
@@ -119,28 +129,223 @@ export const MCP_TOOL_REGISTRY: ToolSpec[] = [
     name: 'get_trends',
     requiredScope: 'health:read',
     description:
-      'Read multi-day time series (7..180 days) including ln(rMSSD)/RHR/CV%, Track A sRPE-TL Uncoupled ACWR, Track B aerobic hrTSS PMC, tri-sport breakdown (running/badminton/strength), sleep debt, and body EWMA/NEAT.',
+      'Read multi-day time series (7..365 days) including ln(rMSSD)/RHR/CV%, Track A sRPE-TL Uncoupled ACWR, Track B aerobic hrTSS PMC, compact dailySeries (sleep, BB, nightStress, Hooper, behaviors, workouts; capped at recent 30d with weeklySummary when days > 60), all-sports breakdown, sleep debt, and body EWMA/NEAT.',
     inputSchema: {
       type: 'object',
       properties: {
-        days: { type: 'number', description: 'Number of days (default 30, range 7..180)' },
+        days: { type: 'number', description: 'Number of days (default 30, range 7..365)' },
       },
     },
     run: async (args, { vault }) => {
       const parsed = parseOrThrow(
-        z.object({ days: z.number().int().min(7).max(180).optional().default(30) }),
+        z.object({ days: z.number().int().min(7).max(365).optional().default(30) }),
         args
       );
       const b = await vault.computeDashboardBundle();
+      const latestDate = b.records[b.records.length - 1]?.date ?? '';
+      const cutoff = latestDate ? shiftIsoDate(latestDate, -(parsed.days - 1)) : '';
+      const windowRecs = latestDate ? b.records.filter((r) => r.date >= cutoff) : [];
+      const srpeByDate = new Map(b.srpeTrack.map((s) => [s.date, s]));
+
+      // Token-safe compact dailySeries: full window for <=60d, last 30d + weeklySummary for >60d
+      const dailyCutoff =
+        parsed.days > 60 && latestDate ? shiftIsoDate(latestDate, -29) : cutoff;
+      const dailySeries = windowRecs
+        .filter((r) => r.date >= dailyCutoff)
+        .map((r) => {
+          const g = r.garmin;
+          const entry: Record<string, unknown> = { date: r.date };
+          if (g.hrvNightMs !== null) entry.hrvMs = g.hrvNightMs;
+          if (g.restingHr !== null) entry.rhr = g.restingHr;
+          if (g.sleep.totalMinutes !== null) entry.tstMin = g.sleep.totalMinutes;
+          if (g.sleep.midSleepMinFromMidnight !== null) entry.midSleepMin = g.sleep.midSleepMinFromMidnight;
+          if (g.sleep.napMinutes && g.sleep.napMinutes > 0) entry.napMin = g.sleep.napMinutes;
+          if (g.sleep.daytimeRestRecharge && g.sleep.daytimeRestRecharge.totalMinutes > 0) {
+            entry.daytimeRecharge = {
+              min: g.sleep.daytimeRestRecharge.totalMinutes,
+              bbGain: g.sleep.daytimeRestRecharge.bbGain,
+              confidence: g.sleep.daytimeRestRecharge.confidence,
+              ...(g.sleep.daytimeRestRecharge.lateNapWarning ? { late: true } : {}),
+            };
+          }
+          if (g.stress.nightAvg !== null) entry.nightStress = g.stress.nightAvg;
+          if (g.bodyBattery.wake !== null) entry.bbWake = g.bodyBattery.wake;
+          if (g.bodyBattery.charged !== null) entry.bbCharged = g.bodyBattery.charged;
+          if (g.bodyBattery.drained !== null) entry.bbDrained = g.bodyBattery.drained;
+          if (r.hooper) {
+            entry.hooperTotal = r.hooper.total;
+            entry.hooperBreakdown = {
+              sleep: r.hooper.sleep,
+              stress: r.hooper.stress,
+              fatigue: r.hooper.fatigue,
+              doms: r.hooper.doms,
+            };
+          }
+          if (r.behaviors.length > 0) {
+            entry.behaviorTags = r.behaviors.map((bh) => bh.tag);
+          }
+          const validW = g.workouts.filter((w) => w.durationMinutes >= 3);
+          if (validW.length > 0) {
+            const ctxByAct = new Map(r.workoutContexts.map((c) => [c.activityId, c]));
+            entry.workouts = validW.map((w) => {
+              const ctx = ctxByAct.get(w.id);
+              const au = ctx
+                ? Math.round(ctx.srpe * ctx.durationMinutes)
+                : Math.round(estimateAutoWorkoutSrpe(w) * w.durationMinutes);
+              return {
+                rawType: w.rawActivityType ?? classifyWorkoutSport(w).key,
+                min: w.durationMinutes,
+                au,
+              };
+            });
+          }
+          return entry;
+        });
+
+      let weeklySummary: Array<Record<string, unknown>> | undefined;
+      if (parsed.days > 60) {
+        const wkMap = new Map<
+          string,
+          { hrvs: number[]; rhrs: number[]; tsts: number[]; totalAu: number; sports: Map<string, number> }
+        >();
+        for (const r of windowRecs) {
+          const dt = new Date(r.date + 'T00:00:00Z');
+          const dow = dt.getUTCDay() || 7;
+          dt.setUTCDate(dt.getUTCDate() - (dow - 1));
+          const wkKey = dt.toISOString().slice(0, 10);
+          const acc = wkMap.get(wkKey) ?? {
+            hrvs: [],
+            rhrs: [],
+            tsts: [],
+            totalAu: 0,
+            sports: new Map<string, number>(),
+          };
+          if (r.garmin.hrvNightMs) acc.hrvs.push(r.garmin.hrvNightMs);
+          if (r.garmin.restingHr) acc.rhrs.push(r.garmin.restingHr);
+          if (r.garmin.sleep.totalMinutes) acc.tsts.push(r.garmin.sleep.totalMinutes);
+          acc.totalAu += srpeByDate.get(r.date)?.dailyAu ?? 0;
+          for (const w of r.garmin.workouts) {
+            if (w.durationMinutes < 3) continue;
+            const label = classifyWorkoutSport(w).label;
+            acc.sports.set(label, (acc.sports.get(label) ?? 0) + 1);
+          }
+          wkMap.set(wkKey, acc);
+        }
+        const avg = (a: number[]) => (a.length ? Math.round((a.reduce((x, y) => x + y, 0) / a.length) * 10) / 10 : null);
+        weeklySummary = [...wkMap.entries()].map(([weekStart, acc]) => ({
+          weekStart,
+          avgHrvMs: avg(acc.hrvs),
+          avgRhr: avg(acc.rhrs),
+          avgSleepMin: avg(acc.tsts),
+          totalAu: Math.round(acc.totalAu),
+          topSports: [...acc.sports.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 3)
+            .map(([k, v]) => `${k}×${v}`),
+        }));
+      }
+
+      const rawBreakdown = computeSportBreakdown(b.records, b.profile, parsed.days);
+      const compactBreakdown = {
+        ...rawBreakdown,
+        categories: (rawBreakdown.categories ?? []).map(({ points: _omit, ...summary }) => summary),
+      };
+
+      const hrvWindow = latestDate ? b.hrvSeries.filter((x) => x.date >= cutoff) : [];
+      const srpeWindow = latestDate ? b.srpeTrack.filter((x) => x.date >= cutoff) : [];
+      const pmcWindow = latestDate ? b.pmcTrack.filter((x) => x.date >= cutoff) : [];
+
       return {
         days: parsed.days,
-        hrvSeries: b.hrvSeries.slice(-parsed.days),
-        srpeTrack: b.srpeTrack.slice(-parsed.days),
-        pmcTrack: b.pmcTrack.slice(-parsed.days),
+        hrvSeries: parsed.days > 60 ? hrvWindow.slice(-60) : hrvWindow,
+        srpeTrack: parsed.days > 60 ? srpeWindow.slice(-60) : srpeWindow,
+        pmcTrack: parsed.days > 60 ? pmcWindow.slice(-60) : pmcWindow,
+        dailySeries,
+        ...(weeklySummary ? { weeklySummary } : {}),
         aerobicZones: b.zones,
-        sportBreakdown: b.sportBreakdown,
+        sportBreakdown: compactBreakdown,
         sleep: b.sleep,
         body: b.body,
+      };
+    },
+  },
+  {
+    name: 'get_sport_trends',
+    requiredScope: 'health:read',
+    description:
+      'Read granular per-sport trends and session metrics (7..365 days or all-time) grouped by raw Garmin activity type (e.g. running, treadmill_running, resort_snowboarding, strength_training, badminton, mobility) with period-over-period comparisons.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: { type: 'number', description: 'Lookback calendar days (default 90, range 7..365)' },
+        allTime: { type: 'boolean', description: 'If true, include entire recorded vault history' },
+        sportKey: {
+          type: 'string',
+          description: 'Optional raw Garmin activity key or Chinese/English keyword filter (e.g. resort_snowboarding, running, 羽球)',
+        },
+        includeSessions: {
+          type: 'boolean',
+          description: 'Include per-session timeline points (default true when sportKey is set, else false)',
+        },
+        maxSessions: { type: 'number', description: 'Max session points per sport (default 30, range 1..100)' },
+      },
+    },
+    run: async (args, { vault }) => {
+      const parsed = parseOrThrow(
+        z.object({
+          days: z.number().int().min(7).max(365).optional().default(90),
+          allTime: z.boolean().optional().default(false),
+          sportKey: z.string().max(80).optional(),
+          includeSessions: z.boolean().optional(),
+          maxSessions: z.number().int().min(1).max(100).optional().default(30),
+        }),
+        args
+      );
+      const b = await vault.computeDashboardBundle();
+      const win: SportTimeWindow = parsed.allTime
+        ? 'all'
+        : parsed.days <= 7
+          ? 7
+          : parsed.days <= 30
+            ? 30
+            : parsed.days <= 180
+              ? 180
+              : 365;
+      const latestDate = b.records[b.records.length - 1]?.date;
+      const customCutoff =
+        !parsed.allTime && latestDate ? shiftIsoDate(latestDate, -(parsed.days - 1)) : null;
+      const filteredRecords = customCutoff
+        ? b.records.filter((r) => r.date >= customCutoff)
+        : b.records;
+
+      const analytics = computeSportWindowAnalytics(
+        parsed.allTime ? b.records : filteredRecords,
+        b.profile,
+        parsed.allTime ? 'all' : win,
+        { anchorDate: latestDate, searchQuery: parsed.sportKey }
+      );
+      const includeSessions = parsed.includeSessions ?? Boolean(parsed.sportKey);
+
+      return {
+        window: {
+          startDate: analytics.startDate,
+          endDate: analytics.endDate,
+          days: parsed.allTime ? analytics.vaultSpanDays : parsed.days,
+          allTime: parsed.allTime,
+        },
+        totalSports: analytics.categories.length,
+        totalSessions: analytics.totalSessions,
+        totalMinutes: analytics.totalMinutes,
+        totalDistanceKm: analytics.totalDistanceKm,
+        totalCalories: analytics.totalCalories,
+        totalAu: analytics.totalAu,
+        periodComparison: analytics.periodComparison,
+        sports: analytics.categories.map((cat) => {
+          const { points, ...summary } = cat;
+          return includeSessions
+            ? { ...summary, points: points.slice(-parsed.maxSessions) }
+            : summary;
+        }),
       };
     },
   },

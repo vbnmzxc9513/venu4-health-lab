@@ -13,10 +13,12 @@ import {
   type Nof1Experiment,
   type PhysiologyProfile,
   type WorkoutContext,
+  type WorkoutSummary,
   createEmptyDailyRecord,
   getTodayInTimezone,
   mergeGarminMetrics,
   mergeHealthConnectPayload,
+  mergeWorkoutsOnlyIntoRecord,
 } from '@venu4/shared';
 import { computeFullAnalyticsBundle } from '../storage/exporters.js';
 import type { VaultRepository } from '../storage/repository.js';
@@ -163,6 +165,53 @@ export class VaultService {
 
     await this.repo.save(state, dirty);
     return { updated: metrics.length, months: [...touchedMonths] };
+  }
+
+  /**
+   * Activity-only Garmin sync (supports up to 365 days in a single lightweight request).
+   * - Strictly preserves existing HRV, sleep, stress, BB, dayFlags, hooper, behaviors, bodyPulse, and workoutContexts.
+   * - Marks newly created historical activity-only days as `validNight: false, baselineExcluded: true`.
+   * - Updates `syncStatus.lastActivitySyncAt` & `activityCoverageStartDate` and defers Drive sync when >3 months touched.
+   */
+  async upsertGarminActivities(
+    workoutsByDate: Record<string, WorkoutSummary[]>,
+    coverageStartDate?: string
+  ): Promise<{ daysTouched: number; months: string[]; driveSyncDeferred: boolean }> {
+    const state = await this.repo.load();
+    const byDate = new Map(state.records.map((r) => [r.date, r]));
+    const touchedMonths = new Set<string>();
+    const nowIso = new Date().toISOString();
+    let daysTouched = 0;
+
+    for (const [date, workouts] of Object.entries(workoutsByDate)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Array.isArray(workouts) || workouts.length === 0) {
+        continue;
+      }
+      touchedMonths.add(date.slice(0, 7));
+      const merged = mergeWorkoutsOnlyIntoRecord(byDate.get(date), date, workouts, nowIso);
+      byDate.set(date, merged);
+      daysTouched += 1;
+    }
+
+    state.records = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+    state.syncStatus.lastActivitySyncAt = nowIso;
+    if (coverageStartDate && /^\d{4}-\d{2}-\d{2}$/.test(coverageStartDate)) {
+      const prev = state.syncStatus.activityCoverageStartDate;
+      state.syncStatus.activityCoverageStartDate =
+        !prev || coverageStartDate < prev ? coverageStartDate : prev;
+    }
+
+    const monthsArr = [...touchedMonths];
+    const deferDriveSync = monthsArr.length > 3;
+    const dirty: DirtySyncScope = {
+      meta: true,
+      months: monthsArr,
+      llmExports: monthsArr.length > 0,
+      deferDriveSync,
+    };
+
+    await this.repo.save(state, dirty);
+    return { daysTouched, months: monthsArr, driveSyncDeferred: deferDriveSync };
   }
 
   /**

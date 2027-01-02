@@ -612,14 +612,34 @@ export function DataVaultView({ bundle, onOpenSettings }: Props) {
                 : '—'}
             </div>
           </div>
-          <div className="p-2.5 rounded-2xl bg-[var(--bg)] border-2 border-[var(--border)]">
-            <div className="text-[11px] font-bold text-[var(--muted)]">💤 白天午睡</div>
+          <div
+            className={`p-2.5 rounded-2xl border-2 ${
+              (g.sleep.napMinutes ?? 0) > 0
+                ? 'bg-[var(--accent-teal-soft)] border-[var(--accent-teal-stroke)]'
+                : g.sleep.daytimeRestRecharge && g.sleep.daytimeRestRecharge.totalMinutes > 0
+                  ? 'bg-[var(--bg)] border-dashed border-[var(--accent-teal-stroke)]'
+                  : 'bg-[var(--bg)] border-[var(--border)]'
+            }`}
+          >
+            <div className="text-[11px] font-bold text-[var(--muted)]">
+              {(g.sleep.napMinutes ?? 0) > 0
+                ? '💤 白天午睡'
+                : g.sleep.daytimeRestRecharge && g.sleep.daytimeRestRecharge.totalMinutes > 0
+                  ? '🔋 日間回充（推論）'
+                  : '💤 白天午睡／回充'}
+            </div>
             <div className="text-sm font-black tabular-nums mt-0.5">
-              {typeof g.sleep.napMinutes === 'number'
-                ? g.sleep.napMinutes > 0
-                  ? `${g.sleep.napMinutes} 分`
-                  : '無'
-                : '—'}
+              {typeof g.sleep.napMinutes === 'number' && g.sleep.napMinutes > 0 ? (
+                <span className="text-[var(--accent-teal-fg)]">{g.sleep.napMinutes} 分</span>
+              ) : g.sleep.daytimeRestRecharge && g.sleep.daytimeRestRecharge.totalMinutes > 0 ? (
+                <span className="text-[var(--accent-teal-fg)]">
+                  ~{g.sleep.daytimeRestRecharge.totalMinutes} 分 (+{g.sleep.daytimeRestRecharge.bbGain}⚡)
+                </span>
+              ) : typeof g.sleep.napMinutes === 'number' ? (
+                '無'
+              ) : (
+                '—'
+              )}
             </div>
           </div>
         </div>
